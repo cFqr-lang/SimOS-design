@@ -1,3 +1,8 @@
+# Node / TypeScript
+node_modules/
+.npm/
+*.tsbuildinfo
+
 # 编译产物
 *.o
 *.obj
@@ -5,14 +10,48 @@
 *.out
 *.dll
 *.so
-build/
 bin/
 obj/
+
+# Vite / Electron / 构建产物
+dist/
+out/
+build/
+release/
+artifacts/
+.cache/
+.vite/
+coverage/
+*.asar
+*.map
+
+# Electron 打包文件
+*.msi
+*.dmg
+*.pkg
+*.app/
+
+# 测试、日志和临时文件
+logs/
+*.log
+tmp/
+temp/
+*.tmp
 
 # IDE 与系统文件
 .vs/
 .vscode/
 .idea/
 __pycache__/
+*.py[cod]
 Thumbs.db
 .DS_Store
+
+# 环境变量与本地配置
+.env
+.env.*
+!.env.example
+
+# 本地实验输出
+**/reports/generated/
+**/experiments/output/

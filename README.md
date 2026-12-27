@@ -1,3 +1,10 @@
-# OS课设
+# SimOS 操作系统课程设计
 
-操作系统课程设计项目仓库（初始化占位）。
+SimOS 是基于 Electron 的可视化操作系统仿真软件。
+
+- [技术选型与四人分工](技术选型与四人分工.md)
+- [详细设计方案 v2.5.1](SimOS模拟操作系统详细设计方案-v2.5-最优定稿.md)
+- [审查分析与整改记录](SimOS-v2.5审查分析与整改记录.md)
+- [组长工作区](01_组长_架构与内核/README.md)
+
+仓库采用 TypeScript 5、Electron、Vite、原生 Canvas 2D、Vitest、Node.js 20 和 electron-builder。成员目录按工作包划分，组长目录维护公共接口和最终集成入口。
