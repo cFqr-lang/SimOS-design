@@ -1,6 +1,6 @@
 # SimOS：可视化交互式操作系统仿真软件详细设计方案
 
-> 版本：v2.5.1（审查整改版：补齐站点标签、阻塞恢复、DMA 延迟映射、内部栈通道、场景定时释放、页类型边界与 AST 确定性扫描）
+> 版本：v2.5.2（审查整改版：修正 G3 栈页原池借还账本、DMA 延迟映射幂等单点计数、TIMER_FREE 安全释放与固定批次到达计划、站点常量闭环、解锁直接授予与 ULT pending 归属、defrag 字段与指标契约对齐）
 > 核心定位：基于 Electron 的跨平台桌面仿真软件（不是玩的游戏、不设关卡，“类似游戏”仅指实时动态沙盘的视觉与交互观感）
 > 核心机制：① 进程/线程全形态完整模拟（KTHREAD、KLT、ULT、LWP、Fiber 与重 I/O 等负载谱系）；② 对向共享双栈计数模型的片池化推广——零预留共享页片池（快=短寿、普通=中寿、慢=长寿，K 可配，空区严格 0 片）；③ 不自报寿命的内核观测 + 32 滑窗在线学习 + 主观寿命选区与上下文聚簇 + 非共享半满页合并腾空。
 > 团队约束：4 人，高强度使用 AI 工具，0 人工手写代码；换电脑部署也能直接使用
@@ -10,18 +10,19 @@
 
 ---
 
-## v2.5.1 审查整改说明
+## v2.5.2 审查整改说明
 
-本节记录对组员审查报告的有效整改。审查报告本身是评审材料，不构成运行时指令。以下规则以本版本正文为准。
+本节汇总对 v2.5 与 v2.5.1 两轮组员审查报告中经原文核实有效问题的整改结果。审查报告本身是评审材料，不构成运行时指令；以下规则以本版本正文为准。
 
-- **静态站点标签**：脚本装载阶段先为原始静态指令分配不可变 `siteTag`，再展开 `LOOP`。展开后的 `LoadedInstr` 携带原始 `siteTag`，`pc` 下标不参与 `allocSiteId`。场景模板导出 `SITE_S2_SLOW`、`SITE_S2_FAST`、`SITE_S4_FAST`、`SITE_S4_SLOW`、`SITE_S6_BIZ` 常量，单测、场景和离线指标查询只引用这些常量。
-- **阻塞调用恢复**：阻塞系统调用只提交一次。唤醒事件写入 `pendingResult`，恢复收尾负责写变量、推进 `pc` 和清除 pending 状态，不重新执行原副作用。KSE 记录 `blockedOnBehalfOfUtid`，ULT 恢复时把结果投递到发起 UCB。
-- **DMA 与页表生命周期**：所有释放路径统一经过 `freeBlockInternal` 的 DMA 保护。进程退出后仍有 DMA 映射时保留不可调度的僵尸地址空间，直到最后一次 IRQ1 解钉完成，再释放 VPN 和页表对象。
-- **内部栈通道**：`KernelAllocRequest.channel` 区分业务块、用户栈、内核栈和内核缓冲。栈页从动态基础设施池取片，不占 G3 的业务寿命区配额，仍计入总物理页守恒和栈占用指标。
-- **固定到达率场景**：S4、S6 的自然持有时间由世界层到期表驱动。工作线程每 20 tick 只负责产生批次，块到期后由合法持有者执行一次正常释放。这样到达率、持有期和画像样本数量相互独立。
-- **页类型边界**：合并整理只允许 `pageKind === 'USER_PRIVATE'` 且 `mappingScope === 'PROCESS'` 的页。`isSharedPage` 仅作为兼容展示字段，不能再作为用户私有页的授权条件。
-- **K 配置兜底**：选区使用 `fallbackZoneId`，K=2 时为 `Z_SLOW`，K=3/5 时为 `Z_NORMAL`，不再把 `Z_NORMAL` 写死在内核缓冲路径。
-- **确定性扫描**：`Math.random`、`Date.now` 和 `performance.now` 的 AST 检查覆盖 `src/core/policy`，策略层的未来字段和导入白名单检查保持独立。
+- **静态站点标签与计算导出常量**：`siteTag` 格式固定为 `'N' + k`（`k` 为原始未展开函数体指令数组中的静态下标），`LOOP` 展开副本共享同一 `siteTag`。`SITE_S2_SLOW` 等 5 个场景站点常量由模板装载器按 `buildAllocSiteId(currentFunc, siteTag)` 实际计算导出，禁止手写预期字符串做反向拼接断言。
+- **阻塞调用恢复**：阻塞系统调用只提交一次。唤醒事件写入发起者 `ExecContext` 中 `ctx.pendingOp.pendingResult`，恢复收尾写变量、推进 `pc` 并清除 pending，不重放副作用。ULT/Fiber 的 `pendingOp` 只存于 `UCB.execContext`；宿主 KSE 仅记录 `BLOCKED` 与 `blockedOnBehalfOfUtid`，不复制 UCB 的 `pendingOp`。`LOCK` 解锁直接把锁授予 FIFO 队首并转移 `ownerTag` 与 `heldMutexIds`；`SEM_POST` 在队列非空时直接移交许可、信号量计数不变。
+- **DMA 延迟映射与僵尸页表单点账本**：`deferredMappingCount` 与 `isZombie` 只存于 `ProcessPageTableHandle`（`PCB` 不存同名字段）。`freeBlockInternal` 先判 `b.freed` 再判 `b.pendingExitReclaim` 幂等跳过；首次转延迟立即从 `privateBlocks` 删除、改内核延迟标签持有，且仅当 `mappingScope === 'PROCESS'` 才给私有页表延迟计数 +1。IRQ1 完成解钉后先正常解绑释放，再减延迟计数；`isZombie` 期间 `PCB.state` 仍为 `'TERMINATED'`。两张生命周期状态迁移表见 3.3 与 4.2。
+- **G3 基础设施栈通道原池借还**：彻底删除 `infrastructureFreePfns` 中转集合。G3 下栈页从来源区 `privateFreePfns(originZone)` 借出、记入 `infrastructureInUsePfns(originZone)`，释放后原路归还 `privateFreePfns(originZone)`，`owner[pfn]` 与 `FreePool.size === 0` 全程不变；G4/A* 栈页从公共池领用并归入 `fallbackZoneId` 的 `ownedPfns`（满足 I1/I3），释放回公共池。业务数据申请绝不跨区借用私有空闲片。I1-G3 份额条含 `infrastructureInUseCount` 独立段，段宽之和严格为 4096。
+- **S4/S6 世界层固定批次到达计划 `BatchArrivalPlan`**：不再靠 KLT 自由循环加 `SLEEP 20` 维持到达率。世界层在精确全局 tick（S4 为 `600 + 20k`、S6 为 `20k`）投递预生成的逻辑 MALLOC 任务到固定通道（代表 KSE 标 `worldDriven: true`），首次尝试固定在 `emitTick`；每个逻辑任务独立持有自己的 OOM 重试状态，绝不阻塞或顺延后续计划批次。持有计划 `computePlannedHoldTicks` 为纯函数，各策略组与 G5 Oracle 共用同一份结果，自然释放以实际 `allocTick + plannedHoldTicks` 登记。
+- **TIMER_FREE 安全释放接口**：`IMemoryManager.releaseNaturalByTimer` 校验当前持有者标签并复用 `freeBlockInternal`（`reason='TIMER_FREE'`），不调用户态 `sysFree`、不误增 `invalidFreeCount`。定时项记录 `{ blockId, holderTag, ctx, varName }`，仅当 `ctx.localVars.get(varName) === blockId` 时才清变量，绝不误删后一轮覆盖写入的新句柄。寿命滑窗学习 `SYS_FREE` 与 `TIMER_FREE` 两类自然释放样本。
+- **页类型与 defrag 字段边界**：合并整理源/目标只检查 `SlabPageInfo` 上真实存在的 `page.pageKind === 'USER_PRIVATE'`（该类别在 6.3 建页规则下已严格对应 `mappingScope === 'PROCESS'`），删除对不存在字段 `page.mappingScope` 的引用。`fallbackZoneId` 在 K=2 为 `Z_SLOW`、K=3/5 为 `Z_NORMAL`。
+- **随机序号、指标与 Oracle 桥接**：`logicalTaskOrdinal` 采用无碰撞编码 `arrivalSeq * 1048576 + spawnOrdinalWithinTask`，随机种子经 `mixLogicalSeed` 整数哈希派生。`MetricsSnapshot` 补齐 `stackPagesInInfrastructurePool`、`spawnStarveRetryTicks`、`spawnPendingAtEnd`，数值字段共 41 个；`blocksFreedCount` 明确含 `TIMER_FREE`；`getPolicySwitches()` 返回 `Readonly<PolicySwitches>`；6.5 明确各组 `poolMode`。G5 Oracle 通过 `getCurrentAllocCallOrdinals` 实验桥回调查询纯函数隐藏持有计划，寿命值不进 `KernelAllocRequest`。
+- **确定性扫描**：`Math.random`、`Date.now` 和 `performance.now` 的 AST 检查覆盖 `src/core/policy` 与 `src/world`，策略层导入白名单与生命周期字段检查保持独立。
 
 ---
 
@@ -222,7 +223,7 @@ export interface PCB {
   priority: number;              // 0 最高 ~ 9 最低
   workloadHintForScenario: WorkloadKind; // 仅世界脚本引擎读取决定跑哪个行为脚本，【严禁进策略层】
   fdTable: Map<number, FdEntry>;
-  pageTable: Map<number, PageTableEntry>; // key = vpn
+  pageTable: Map<number, PageTableEntry>; // key = vpn（与 ProcessPageTableHandle.pageTable 引用同一个 Map；延迟计数与 isZombie 只存于 Handle）
   pfnToVpn: Map<number, number>; // 反查辅助：同一物理片在本进程内最多映射到一个 vpn（无别名）
   vpnBitmap: Uint32Array;        // 私有 vpn 号段（1..399999）占用位图，解绑归还、按最低连续可用位分配复用
   privateBlocks: Set<number>;    // 本进程拥有的非共享块 blockId（释放时同步删除；与栈块共用统一幂等释放入口）
@@ -234,7 +235,6 @@ export interface PCB {
   exitTick: number | null;
   deadlineMissCount: number;
   scriptData: Record<string, unknown>;
-  deferredMappingCount: number; // 进程退出后仍被 DMA 钉住的映射数量
 }
 
 export interface KSE {
@@ -255,6 +255,7 @@ export interface KSE {
   userStackBlockId: number;      // KLT 与执行用户脚本的主 KSE 为 2 片用户栈块 ID；纯 KTHREAD 与 LWP 载体为 0
   execContext: ExecContext;
   ultDispatcherPid: number | null;
+  worldDriven?: boolean;         // true=世界层通道代表 KSE，由 BatchArrivalPlan 桥直接驱动逻辑申请，调度器跳过其常规 stepContext
 }
 
 export interface UCB {
@@ -306,8 +307,11 @@ export interface ExecContext {
   callFrames: CallFrame[];       // CALL/RETURN 调用帧栈：CALL 压入 {func: currentFunc, returnPc: pc+1}，RETURN 弹出恢复
   pendingOp: PendingOp;          // 未完成操作的参数与恢复收尾状态
   nextOpSeq: number;              // 每个执行流单调递增，防止重复提交同一阻塞副作用
+  logicalTaskOrdinal: number;     // 逻辑任务无碰撞序号（外部/脚本派生见 3.3，世界通道任务由计划器预分配）
+  siteCallCounts: Map<string, number>; // 各 allocSiteId 在本执行流内已发起的 MALLOC 宏次数（进入宏 +1，OOM 重试不加）
+  currentAllocRefTick: number;    // 当前 MALLOC 宏首次尝试 tick（OOM 重试不更新，供 Oracle 计划纯函数使用；非宏期间为 0）
   lastSyscallResult: number;     // 最近一次系统调用返回码（成功 >=0 或 blockId/fd；EAGAIN 固定为 -11，非阻塞脚本可读）
-  rngState: number;              // 该执行流独立的 32 位随机状态（初值由 rootSeed 与 arrivalSeq 派生）
+  rngState: number;              // 该执行流独立的 32 位随机状态（初值由 mixLogicalSeed(rootSeed, arrivalSeq, spawnOrdinalWithinTask) 派生，见 3.3）
 }
 ```
 
@@ -315,23 +319,32 @@ export interface ExecContext {
 
 ### 3.3 创建、退出、PCB 状态派生与合法回收规则（负责人 A）
 
-- **创建（栈分配铁律）**：`createProcess` 分配 PID、建独立页表 `pcb.pageTable` 与 `pfnToVpn`（`vpn` 从 `1..399999` 私有号段中按最低可用号分配，解绑时归还复用，见 3.7 第 6 条），建主 KSE（占 4 片内核栈 + **2 片用户栈**，因为默认主 KSE 要跑用户脚本；在 T1 专项 fixture 中若显式声明主 KSE 仅作纯内核载体不执行独立脚本，则其 `userStackBlockId=0` 不领用户栈，T1 四组用户栈统一按 `32/32/32/0` 精确统计），记 `kernelDebtTicks += 15`；`spawnKlt` 新建 `KLT` 型 KSE 并申请 **4 片内核栈 + 2 片用户栈**；`spawnLwp` 新建 `LWP` 载体 KSE 并申请 **4 片内核栈**（`userStackBlockId = 0`，其上运行的用户线程 UCB 各自持 2 片用户栈），静态绑定 UCB 到 LWP（同进程 KSE/UCB 共享 `pcb.fdTable`，创建线程不增加 fd 打开引用计数，仅 `sys_open`/`sys_close` 修改之）；`spawnUlt` 建 UCB 并领 **2 片用户栈**（不新建 KSE）；`spawnFiber` 建轻量 UCB（`userStackBlockId = 0`，**不领物理块**）；纯内核线程 `KTHREAD`（如 `kflushd`、`kreclaimd`）只建 KSE 领 **4 片内核栈**（`userStackBlockId = 0`）。所有内核栈块 `isKernelStack=true` 为独占 4 片组，映射建在 `kernelPageTable`（见 3.7 第 6 条）；用户栈块为非共享独占 2 片组（`sizeBytes=8192` 走 Frame-Group），映射建在所属进程 `pcb.pageTable`，并记入内部 `stackBlockIds` 集合（栈块不进寿命学习画像）。栈分配不经 `SubjectiveRouter` 寿命推断。内核栈和用户栈分别通过 `channel=KERNEL_STACK` 与 `channel=USER_STACK` 从动态基础设施池取片，不占 G3 的业务寿命区配额。基础设施池不预留物理片，仍从全局可用片中动态取片并在释放后归还，指标单列 `stackPagesInInfrastructurePool` 与 `spawnStarveRetryTicks`。**栈分配失败时的固定重试（保证各策略创建拓扑一致）**：`createProcess`/`spawnKlt`/`spawnLwp`/`spawnUlt` 申请栈片若遇公共池或基础设施池不足，不静默放弃创建、不改变任务拓扑，而是进入按 `arrivalSeq` 排序的 `pendingSpawnQueue`；队首任务每 20 tick 重试，后续任务不得插队。脚本内 `SPAWN_*` 使用 `pendingOp.kind=SPAWN_STACK_RETRY` 保存请求和已创建数量，每次重试只创建剩余部分；记录 `spawnStarveRetryTicks` 和 `spawnPendingAtEnd`。外部任务使用 `(rootSeed, arrivalSeq)` 派生逻辑序号，脚本内新建执行流使用预分配的 `logicalSpawnOrdinal = arrivalSeq + spawnOrdinalWithinTask` 派生独立 `localRng`，绝不使用运行期动态分配的 `kseId`/`utid`，也不让同批子线程共享序号。
+- **创建（栈分配铁律）**：`createProcess` 分配 PID、建独立页表 `pcb.pageTable` 与 `pfnToVpn`（与 `ProcessPageTableHandle` 共享同一 Map/位图引用，`vpn` 从 `1..399999` 私有号段按最低可用号分配、解绑归还复用，见 3.7 第 6 条），建主 KSE（占 4 片内核栈 + **2 片用户栈**，因为默认主 KSE 要跑用户脚本；在 T1 专项 fixture 中若显式声明主 KSE 仅作纯内核载体不执行独立脚本，则其 `userStackBlockId=0` 不领用户栈，T1 四组用户栈统一按 `32/32/32/0` 精确统计），记 `kernelDebtTicks += 15`；`spawnKlt` 新建 `KLT` 型 KSE 并申请 **4 片内核栈 + 2 片用户栈**；`spawnLwp` 新建 `LWP` 载体 KSE 并申请 **4 片内核栈**（`userStackBlockId = 0`，其上运行的用户线程 UCB 各自持 2 片用户栈），静态绑定 UCB 到 LWP（同进程 KSE/UCB 共享 `pcb.fdTable`，创建线程不增加 fd 打开引用计数，仅 `sys_open`/`sys_close` 修改之）；`spawnUlt` 建 UCB 并领 **2 片用户栈**（不新建 KSE）；`spawnFiber` 建轻量 UCB（`userStackBlockId = 0`，**不领物理块**）；纯内核线程 `KTHREAD`（如 `kflushd`、`kreclaimd`）只建 KSE 领 **4 片内核栈**（`userStackBlockId = 0`）。所有内核栈块 `isKernelStack=true` 为独占 4 片组，映射建在 `kernelPageTable`（见 3.7 第 6 条）；用户栈块为非共享独占 2 片组（`sizeBytes=8192` 走 Frame-Group），映射建在所属进程 `pcb.pageTable`，并统一记入 MemoryManager 内部 `stackBlockIds: Set<number>`（含内核栈与用户栈块 ID，用于精确统计存活栈占片；栈块不进寿命学习画像、不发业务 `ALLOC` 事件）。栈分配不经 `SubjectiveRouter` 寿命推断，经 `channel=KERNEL_STACK` 与 `channel=USER_STACK` 走基础设施栈通道（取片与归还按 `poolMode` 执行 4.4/4.5 规则：G3 从各区 `privateFreePfns` 临时借用并原池归还、不占 `ownedPfns`；G4/A* 从 `FreePool` 领并归入 `fallbackZoneId` 的 `ownedPfns`；G1/G2/G6 从 `FreePool` 领标 `owner=-2`）。指标单列 `stackPagesInInfrastructurePool`（当前所有存活栈块 `pfns.length` 之和）、`spawnStarveRetryTicks` 与 `spawnPendingAtEnd`（口径见 8.2）。**栈分配失败时的固定重试（保证各策略创建拓扑一致）**：`createProcess`/`spawnKlt`/`spawnLwp`/`spawnUlt` 申请栈片若遇片源不足，不静默放弃创建、不改变任务拓扑，而是进入按 `arrivalSeq` 排序的 `pendingSpawnQueue`；队首任务每 20 tick 重试，后续任务不得插队。脚本内 `SPAWN_*` 使用 `pendingOp.kind=SPAWN_STACK_RETRY` 保存请求和已创建数量，每次重试只创建剩余部分。**逻辑序号与本地随机种子（无碰撞铁律）**：`spawnOrdinalWithinTask` 为该外部任务内预分配的脚本派生子序号（`0 <= spawnOrdinalWithinTask < 1048576`，超界直接断言报错）；`logicalTaskOrdinal = arrivalSeq * 1048576 + spawnOrdinalWithinTask`（外部任务本身 `spawnOrdinalWithinTask = 0`），彻底消除 `(0,1)` 与 `(1,0)` 相加碰撞。所有执行流 `localRng` 初值由纯函数 `mixLogicalSeed(rootSeed, arrivalSeq, spawnOrdinalWithinTask)` 计算（FNV/`Math.imul` 整数混合三个输入并雪崩：`h = (rootSeed ^ 0x9E3779B9) >>> 0` → `h = Math.imul(h ^ arrivalSeq, 0x85EBCA6B) >>> 0; h ^= h >>> 13` → `h = Math.imul(h ^ spawnOrdinalWithinTask, 0xC2B2AE35) >>> 0; h ^= h >>> 16`，绝不使用运行期动态分配的 `kseId`/`utid`，也不让同批子线程共享种子）。
 - **`PCB.state` 派生优先级（写死规则防歧义）**：每 tick 末或状态变化后按所属 KSE 与 UCB 重算：
   `任一子执行实体 RUNNING → PCB=RUNNING`；否则 `任一 READY → PCB=READY`；否则 `未启动过 NEW → PCB=NEW`；否则 `任一 BLOCKED → PCB=BLOCKED`；全部 `TERMINATED → PCB=TERMINATED`。界面进程卡片圆点显示派生 `PCB.state`，展开行显示每个 KSE 各自的 `KSE.state`。
 - **退出回收与互斥锁纪律**：
   - 脚本正常退出前必须先 `UNLOCK` 释放自身所持互斥锁再执行 `EXIT`；
   - **统一锁所有者纪律**：锁表 `MutexRecord.ownerTag` 记录持有执行流标签（KSE 为 `${pid}:${kseId}`、UCB 为 `${pid}:u${utid}`）；非持有者调用 `UNLOCK` 一律拒绝并累加 `invalidLockOpCount`，不改变锁状态；KSE 与 UCB 退出时均检查自身 `heldMutexIds`，非空则将这些锁置 `ORPHANED`（`ownerTag` 置 null、等待者继续阻塞不唤醒）、累加 `abnormalLockExitCount` 并弹红色告警角标（**绝不静默自动放锁掩盖死锁**）；
-  - **统一幂等内部释放入口 `freeBlockInternal`**：所有内部清理路径（线程退出栈回收、进程退出清理、延迟回收、队列清场）都调用同一个内部函数，首行判断 `if (b.freed) return;` **静默幂等返回且不计 `invalidFreeCount`**，释放时同步从 `privateBlocks` 与栈块集合中 `delete(blockId)`；只有外部用户 `sys_free` 入口传入已 `freed` 块才计 `invalidFreeCount`（杜绝步骤①释放栈后步骤②再遍历 `privateBlocks` 造成误计重复释放）； **任何调用方在进入真正释放前都必须先检查 `dmaPinCount`：若大于 0，只设置 `pendingExitReclaim=true`、改为 `KERNEL:DEFERRED_RECLAIM` 持有标签并登记等待 IRQ1，绝不清槽、删 PTE 或回收物理页。该检查位于 `freeBlockInternal`，覆盖普通 free、KSE/UCB 退出、进程退出和队列清理。**
-  - KSE 退出：释放其 4 片内核栈块（若 `userStackBlockId > 0` 同步释放其 2 片用户栈块）并从就绪/CPU 核移除；若其 `localVars` 仍持有未移交的用户块句柄（`handleHolders` 含本执行流标签），按 `EXIT_RECLAIM` 回收这些块（队列 `'QUEUE:'` 标签名下的块不受影响）；
-  - ULT 退出：释放其 2 片用户栈模拟块并从 `UltDispatcher` 移除（Fiber 退出 `userStackBlockId=0` 无需释放栈块）；同样执行上方 `heldMutexIds` 孤儿锁检查与自身持有句柄回收；
-  - 进程退出钩子 `releaseProcessResources(pid)` 严格按固定顺序执行：① 释放该进程所有残余 KSE/UCB 的用户栈块与私有栈块；② 回收 `privateBlocks` 中全部剩余私有块：其中 `dmaPinCount === 0` 的块直接走正常释放（`PTE.refCount--`、归零解绑 `pcb.pageTable`/`pcb.pfnToVpn`、`recycleIfPageEmpty`，触发 Monitor `FREE` 事件 `reason='EXIT_RECLAIM'`）；`dmaPinCount > 0` 的块**暂不释放槽位与物理页**，置 `pendingExitReclaim = true`、`deferredMappingCount += 1` 并把 `handleHolders` 置为 `{'KERNEL:DEFERRED_RECLAIM'}`（`refCount` 保持 1，用户权限判定自然不可再操作它），挂入内核延迟回收表等待 IRQ1 解钉后自动回收；③ 扫描共享块 `handleHolders` 处理以 `${pid}:` 为前缀的本进程持有者标签（同理若块 `dmaPinCount > 0` 则转 `KERNEL:DEFERRED_RECLAIM` 延迟回收，否则正常释放）——带 `'QUEUE:'` 前缀的队列持有标签不属于任何 pid，绝不因进程退出而清除或误释放队列中仍在传递的块；④ 关闭 `fdTable` 所有 fd（调用 A 侧 `devices.ts` 的 fd 关闭流程，递减全局 `inodeOpenCount` 并按全局打开计数与脏页规则做锚点回收，A 先删缓存索引项再调 `memory.kernelFreeInternal` 释放块）；⑤ 只清理键前缀为 `${pid}:` 的进程内互斥锁（先按各子实体 `heldMutexIds` 记录孤儿锁与 `abnormalLockExitCount`，再清理 `mutexId` 以 `${pid}:` 为前缀的锁表项和信号量项，**绝不清除其它进程同名的锁**）；⑥ 若 `deferredMappingCount === 0`，销毁空的 `pcb.pageTable`/`pcb.pfnToVpn`；若仍大于 0，则保留一个不可调度的僵尸地址空间对象，保留 PTE、`pfnToVpn` 和 VPN 位图占用，直到最后一个 IRQ1 解钉并完成延迟块回收，再销毁页表和释放 VPN。最后唤醒 JOIN 父进程。
+  - **统一幂等内部释放入口 `freeBlockInternal`**：所有内部清理路径（线程退出栈/句柄回收、进程退出清理、延迟回收收尾、队列清场）都调用同一个内部函数 `freeBlockInternal(blockId, tick, reason, mode = 'NORMAL')`（`reason ∈ FreeReason`；`mode` 供 IRQ1 延迟收尾传 `'DEFERRED_COMPLETE'`，其余一律默认 `'NORMAL'`）。固定前置判断顺序：① `const b = blocks.get(blockId); if (!b || b.freed) return false;`（内部清理幂等静默返回，不计 `invalidFreeCount`）；② `if (mode === 'NORMAL' && b.pendingExitReclaim) return false;`（**已登记延迟回收的块幂等跳过，绝不重复累加延迟计数或改标签**）；③ DMA 延迟分支：若 `mode === 'NORMAL'` 且 `b.dmaPinCount > 0`，原子执行 `b.pendingExitReclaim = true`、`b.handleHolders = new Set(['KERNEL:DEFERRED_RECLAIM'])`、`b.refCount = 1`（保持 1 满足 I4-⑤）、**立即从 `privateBlocks` 与 `stackBlockIds` 中 `delete(blockId)`**、加入内部 `deferredBlockIds: Set<number>`；**仅当 `b.mappingScope === 'PROCESS'` 时**才取 `handle = getProcessPageTable(b.ownerPidForMapping)` 执行 `handle.deferredMappingCount += 1`（共享块映射在 `kernelSharedPageTable`，绝不动私有页表计数）；随后发送释放挂起诊断（不发 `FREE` 事件，等真正解钉释放时才发一次），返回 `false`。④ 正常释放分支（`b.dmaPinCount === 0` 或 `mode === 'DEFERRED_COMPLETE'`）：清空 `handleHolders`、`b.refCount = 0`、`b.freed = true`，从 `privateBlocks`/`stackBlockIds` 删除；`isSlabSlot === true` 清槽 `slotBlocks[s]=0, liveSlots--`、`PTE.refCount--` 并调 `recycleIfPageEmpty`（PTE 与 `vpnBitmap` 归还都在 `recycleIfPageEmpty` 内完成）；`isSlabSlot === false`（Frame-Group 独占组）调用统一 `recycleFrameGroupBlock(b)` 解绑全部 `vpnBase..vpnBase+npages-1` PTE/位图/`pfnToVpn` 并按 `poolMode` 归还片源。⑤ 发一次 Monitor `FREE` 事件（携带本块 `reason`），且**仅当 `reason === 'SYS_FREE' || reason === 'TIMER_FREE'` 时 `blocksFreedCount++`**；只有外部用户 `sys_free` 传入已 `freed`/不存在块才计 `invalidFreeCount`（杜绝步骤①释放栈后步骤②再遍历造成误计重复释放）。
+  - KSE 退出：释放其内核栈块（`userStackBlockId > 0` 同步释放其用户栈块）并从就绪/CPU 核移除；扫描 `localVars` 快照收集 `handleHolders.has(本KSE标签)` 的块 ID（`QUEUE:` 标签与已 `freed` 块自然跳过），统一调 `freeBlockInternal(blockId, tick, 'EXIT_RECLAIM')`（DMA 钉住块由内部入口自动转延迟回收）。
+  - ULT 退出：释放其用户栈模拟块并从 `UltDispatcher` 移除（Fiber 退出 `userStackBlockId=0` 无需释放栈块）；同样执行自身 `heldMutexIds` 孤儿锁检查，并扫描 `localVars` 快照统一调 `freeBlockInternal(..., 'EXIT_RECLAIM')` 回收自身持有句柄（绝不手写第二套 DMA 延迟分支）。
+  - 进程退出钩子 `releaseProcessResources(pid)` 严格按固定顺序执行：① 释放该进程所有残余 KSE/UCB 的用户栈块与内核栈块（走 `freeBlockInternal`）；② 对 `Array.from(privateBlocks)` **快照**逐个调用 `freeBlockInternal(blockId, tick, 'EXIT_RECLAIM')`（`dmaPinCount === 0` 的正常释放解绑；`> 0` 的自动走幂等延迟分支、立即移出 `privateBlocks`，绝不手写另一套 `deferredMappingCount += 1`）；③ 扫描全部 `!freed` 共享块，凡 `handleHolders` 中标签以 `${pid}:` 开头的（`handleHolders.size === 1`，本进程即唯一持有者），统一调用 `freeBlockInternal(blockId, tick, 'EXIT_RECLAIM')`——非钉住则正常释放并换标签，钉住则转内核延迟标签等待 IRQ1；带 `'QUEUE:'` 前缀的队列持有标签不属于任何 pid，**绝不因进程退出而清除或误释放队列中仍在传递的块**；④ 关闭 `fdTable` 所有 fd（调用 A 侧 `devices.ts` 的 fd 关闭流程，递减全局 `inodeOpenCount` 并按全局打开计数与脏页规则做锚点回收，A 先删缓存索引项再调 `memory.kernelFreeInternal` 释放块）；⑤ 只清理键前缀为 `${pid}:` 的进程内互斥锁（先按各子实体 `heldMutexIds` 记录孤儿锁与 `abnormalLockExitCount`，再清理 `mutexId` 以 `${pid}:` 为前缀的锁表项和信号量项，**绝不清除其它进程同名的锁**）；⑥ 取唯一 `handle = getProcessPageTable(pid)`：若 `handle.deferredMappingCount === 0 && handle.pageTable.size === 0`（且 `pfnToVpn.size === 0`），立即销毁私有页表/反查表并释放 `vpnBitmap`（置 `handle.isDestroyed = true`）；否则保留映射对象（`handle.isZombie = true`，仅表示“停止调度用户代码但保留映射”，**`pcb.state` 仍严格为 `'TERMINATED'`，不新增 `'ZOMBIE'` 枚举值**），直到 IRQ1 完成最后一块延迟块解绑释放且满足上述归零条件时由 `completeDeferredReclaim` 销毁。最后唤醒 JOIN 父进程。**`deferredMappingCount` 与 `isZombie` 唯一存于 `ProcessPageTableHandle`**，`PCB` 不再保存同名字段。
+
+  **DMA 延迟块生命周期状态迁移表（实现与单测直接对照）**：
+
+  | 状态阶段 | 触发动作 | 关键账本变化（全部幂等） |
+  | --- | --- | --- |
+  | 正常持有 | 用户/内部分配成功 | `!freed`、`pendingExitReclaim=false`、`handleHolders={holderTag}`、`privateBlocks` 含本块、私有 `deferredMappingCount` 不变 |
+  | 首次转延迟 | 任一路径调 `freeBlockInternal` 且 `dmaPinCount > 0` | 置 `pendingExitReclaim=true`、持有者改为 `'KERNEL:DEFERRED_RECLAIM'`、**立即移出 `privateBlocks`**；仅 `mappingScope==='PROCESS'` 时 `handle.deferredMappingCount += 1`；进程已退出则 `handle.isZombie=true` |
+  | 重复退出/清理钩子 | 再次调用 `freeBlockInternal` 或进程②步扫描 | 命中 `b.freed` 或 `b.pendingExitReclaim` 前置幂等返回，**计数不重复 +1、标签不变、不重复发 `FREE` 事件** |
+  | IRQ1 解钉收尾 | `dmaPinCount` 减至 0 且 `pendingExitReclaim === true` | 调 `completeDeferredReclaim`：`mode='DEFERRED_COMPLETE'` 走正常解槽/解组与 `poolMode` 片源归还（发一次 `reason='EXIT_RECLAIM'` 的 `FREE`，不计 `blocksFreedCount`）；解绑完成后若 `mappingScope==='PROCESS'` 则 `handle.deferredMappingCount -= 1`；满足 `isZombie && deferredMappingCount === 0 && pageTable.size === 0` 时销毁僵尸页表并释放 VPN 资源 |
   - 用户私有块**只有用户主动 `sys_free`、世界层自然到期 `TIMER_FREE` 或所属进程退出时**才会被回收，绝不被路由器凭空释放（页片合并整理只“搬位置换页片”，不释放块的所有权）。
 
 ### 3.4 子系统二：多核 CPU 与调度算法（负责人 A）
 
 - 虚拟核数默认 **4 核**（界面可切 1/2/4/8）。
 - 每推进 1 个全局 `tick` 的严格固定顺序：
-  1. 定时器到期检查（唤醒 `blockUntilTick == tick` 任务）；
+  1. 定时器与世界计划到期检查（**严格按以下子顺序**：① 处理本 tick 到期的世界层自然释放桶 `naturalFreeByTick.get(tick)`（先释放腾片，避免同 tick 新批因缺片假 OOM）；② 触发 `emitTick === tick` 的 `BatchArrivalPlan` 计划批次，生成逻辑 MALLOC 任务并**立即发起首次 `sysAlloc`**；③ 处理 `nextAttemptTick === tick` 的世界层逻辑任务 OOM 重试与 `pendingSpawnQueue` 栈重试；④ 唤醒 `blockUntilTick == tick` 的常规阻塞任务）；
   2. 外设队列推进与中断处理（到期磁盘 I/O 产生 IRQ1、网络事件产生 IRQ2，唤醒阻塞 KSE 入就绪队列）；
   3. 每个虚拟 CPU 核执行调度与当前实体推进（按 3.2.3 节内核债务规则在同一时间片内先还债后跑用户指令；时间片耗尽或高优先级抢占时按 RR/PRIORITY 规则重排，切换给下一个要运行的 KSE 记 `kernelDebtTicks += 3`）。
 - 可切换算法（本版只实现这两种并保证质量）：`RR`（时间片轮转，20 tick）与 `PRIORITY`（优先级抢占，0 最高，实时任务最高优先，同优先级内按 RR 轮转）。`MLFQ` 已按第 13.1 节砍单第 1 顺位**默认不实现**（界面调度下拉框只提供 `RR` 和 `PRIORITY`，不提供点了无效果的 MLFQ 选项；代码也不留半成品 MLFQ 分支）。
@@ -341,12 +354,12 @@ export interface ExecContext {
 | 系统调用 | 参数（无寿命字段） | 内核语义 | 给 Monitor 的可观测事件 |
 | --- | --- | --- | --- |
 | `sys_alloc` | `sizeBytes`, `isShared?=false` | 内核从当前 `LoadedInstr.siteTag` 生成 `allocSiteId = currentFunc + '@' + siteTag`。`siteTag` 在原始静态程序装载时生成，`LOOP` 展开后的 `pc` 下标不参与站点键，见 7.2。栈块、内核页缓存块等内部通道块不走本业务画像入口；把 `{sizeBytes, isShared, allocSiteId, pid, kseId, tick}` 传内存子系统；成功则在进程页表为物理片建立/复用 `vpn → pfn` 映射，将块逻辑起始虚拟地址 `vaddr = vpn*4096 + slotByteOffset` 记入 `BlockRecord`，返回句柄 `blockId` 存入 `localVars`。**失败统一走固定 OOM 处理（见下方说明）** | `ALLOC`（blockId, sizeBytes, allocSiteId, pid, tick，无寿命） |
-| `sys_free` | `handle`（`blockId`） | 按 3.5.1 合法释放判定式校验（另强制要求 `block.dmaPinCount === 0`；若块正处 DMA 钉住期则返回 `false` 并累加 `busyFreeCount`，不改动任何槽位/页表/计数状态）；**校验通过后立即释放该块全部所有权**（本模型为句柄所有权移交语义，`BlockRecord.refCount` 恒等于 `handleHolders.size` 且正常持有恒为 1，不做多持有者递减等待），释放槽位并执行统一页表解绑检查，若页片 `liveSlots` 降为 0 则**立即解绑整页映射并把该片归还公共空闲片池 FreePool**；返回成功与否 | `FREE`（blockId, sizeBytes, allocTick, freeTick=tick, reason='SYS_FREE'） |
+| `sys_free` | `handle`（`blockId`） | 按 3.5.2 合法释放判定式校验（另强制要求 `block.dmaPinCount === 0`；若块正处 DMA 钉住期则返回 `false` 并累加 `busyFreeCount`，不改动任何槽位/页表/计数状态）；**校验通过后立即释放该块全部所有权**（本模型为句柄所有权移交语义，`BlockRecord.refCount` 恒等于 `handleHolders.size` 且正常持有恒为 1，不做多持有者递减等待），统一调用 `freeBlockInternal(blockId, tick, 'SYS_FREE')` 释放槽位并执行统一页表解绑：若 Slab 页 `liveSlots` 降为 0 则调 `recycleIfPageEmpty` 解绑整页并按 `poolMode` 归还（**G3 回本区 `privateFreePfns`、其余模式回公共 `FreePool`**）；Frame-Group 独占组块调 `recycleFrameGroupBlock` 同规则归还 | `FREE`（blockId, sizeBytes, allocTick, freeTick=tick, reason='SYS_FREE'） |
 | `sys_open` / `sys_close` | `fileId` / `fd` | 维护当前进程 `fdTable` 与全局虚拟 inode 表 `inodeOpenCount`（全系统打开计数）：`sys_open` 建本进程 `FdEntry` 并 `inodeOpenCount++`；`sys_close` 关闭本进程 fd 并 `inodeOpenCount--`。**仅当全局 `inodeOpenCount` 归零**时由 A 侧页缓存管理器执行 `closeAnchor('INODE_CACHE', inodeId)`：`dirty=true` 的缓存页先简化同步写回虚拟磁盘（`dirty=false`），随后**先从 `pageCache` Map 删除索引项**、再调 `kernelFreeInternal` 解绑释放物理片（`kflushd` 刷脏的干净页仅在 fd 打开计数未归零时可被 LRU 回收） | `FD_OPEN` / `FD_CLOSE`（fd 统计快照） |
 | `sys_socket` | `op`, fd 参数, `nonBlock?=false` | 维护 socket 状态与连接/包队列；阻塞模式无数据时挂起 KSE（`NET_POLL`），非阻塞立即返回 EAGAIN（结果码 -11 写入 `lastSyscallResult` 和可选 `saveResultAs`，不挂起宿主，由解释器对非阻塞 EAGAIN 统一追加一次用户态 `YIELD`） | `SOCKET_OP`（op, nonBlock, listenFd 数, activeConn 数） |
-| `sys_read` / `sys_write` | `fd`, `lengthBytes`, `pinUserBuf?=false`, `userBufHandle?=0` | 页缓存命中且状态为 `READY` 时直接返回；`nonBlock=true` 遇未命中或缓存仍在填充时直接返回 `EAGAIN`，不分配新缓存块、不提交磁盘 I/O；阻塞模式未命中才向内存子系统申请内核页缓存块（`isKernelOwned=true`，锚点关联 inode，4096B 走独占 1 片 Frame-Group，映射入 `kernelPageTable`），提交磁盘请求并阻塞至 IRQ1；若调用方显式传 `pinUserBuf=true` 且 `userBufHandle` 有效（模拟 DMA 直写用户缓冲区），则**强制按阻塞磁盘 I/O 处理（忽略 `nonBlock=true`）**并校验缓冲块 `!freed`，对该用户缓冲块执行 `b.dmaPinCount += 1`，**若自增前 `b.dmaPinCount === 0`（0→1 跳变）则其所在 Slab 页 `page.pinnedSlotCount += 1`**（独占整片组块同理维护页级钉住计数）；磁盘请求项固定记录 `pinnedBufBlockId` 与钉住时物理页 `pinPfn`，IRQ1 完成时做防御性解钉：**仅当该块记录仍存在、`!b.freed` 且 `b.dmaPinCount > 0` 时才执行 `b.dmaPinCount -= 1`，并在减后恰为 0（1→0 跳变）时对 `pinPfn` 对应页执行 `pinnedSlotCount -= 1`**（若块已释放或计数已为 0 则不再触碰页计数），随后若 `b.pendingExitReclaim === true`（进程曾提前退出）则立即由内核完成该延迟块的槽位释放与 `recycleIfPageEmpty` 回收，最后唤醒仍在阻塞的 KSE | `IO_SYSCALL`（fd, length, cacheHit, pinUserBuf, tick） |
-| `sys_lock` / `sys_unlock` | `mutexName`（脚本锁名字符串） | **进程内作用域互斥锁**：内部锁表键为 `${pid}:${mutexName}`（锁表记录见 `MutexRecord`），不同进程同名 `lock1` 绝不互相阻塞。加锁时把调用者执行流标签写入 `ownerTag` 并加入其 `heldMutexIds`；**未获锁挂起当前执行实体（`blockReason='MUTEX_WAIT'`，ULT 按 M:1 规则连带挂起宿主 KSE）**。`UNLOCK` 强制校验调用者标签 === `ownerTag`，非持有者拒绝并计 `invalidLockOpCount`；合法解锁后清空 `heldMutexIds` 并按 FIFO 唤醒等待队列（ULT 等待者唤醒其宿主） | `LOCK` / `UNLOCK` / `LOCK_BLOCK` |
-| `sys_sem_wait` / `sys_sem_post` | `semName` | **进程内作用域计数信号量**：内部键为 `${pid}:${semName}`，执行 PV 操作；计数不足阻塞时挂起执行实体并令 `blockReason='SEM_WAIT'`（ULT 按 M:1 内核阻塞 syscall 规则连带挂起宿主），`sys_sem_post` 按 FIFO 唤醒等待者；进程退出只清理 `${pid}:` 前缀信号量项（已挂在信号量上的等待者若属本进程已由退出流程一并终止） | `SEM_WAIT` / `SEM_POST` |
+| `sys_read` / `sys_write` | `fd`, `lengthBytes`, `pinUserBuf?=false`, `userBufHandle?=0` | 页缓存命中且状态为 `READY` 时直接返回；`nonBlock=true` 遇未命中或缓存仍在填充时直接返回 `EAGAIN`，不分配新缓存块、不提交磁盘 I/O；阻塞模式未命中才向内存子系统申请内核页缓存块（`isKernelOwned=true`，锚点关联 inode，4096B 走独占 1 片 Frame-Group，映射入 `kernelPageTable`），提交磁盘请求并阻塞至 IRQ1；若调用方显式传 `pinUserBuf=true` 且 `userBufHandle` 有效（模拟 DMA 直写用户缓冲区），则**强制按阻塞磁盘 I/O 处理（忽略 `nonBlock=true`）**并校验缓冲块 `!freed`，对该用户缓冲块执行 `b.dmaPinCount += 1`，**若自增前 `b.dmaPinCount === 0`（0→1 跳变）则其所在 Slab 页 `page.pinnedSlotCount += 1`**（独占整片组块同理维护页级钉住计数）；磁盘请求项固定记录 `pinnedBufBlockId` 与钉住时物理页 `pinPfn`，IRQ1 完成时做防御性解钉：**仅当该块记录仍存在、`!b.freed` 且 `b.dmaPinCount > 0` 时才执行 `b.dmaPinCount -= 1`，并在减后恰为 0（1→0 跳变）时对 `pinPfn` 对应页执行 `pinnedSlotCount -= 1`**（若块已释放或计数已为 0 则不再触碰页计数与延迟收尾），随后若 `b.pendingExitReclaim === true` 且 `dmaPinCount` 已归零（进程/线程曾提前退出），则立即由内核完成延迟收尾 `completeDeferredReclaim`（走 `freeBlockInternal(..., 'EXIT_RECLAIM', 'DEFERRED_COMPLETE')` 执行槽/组解绑与 `poolMode` 片源归还，解绑后再将 `b.mappingScope === 'PROCESS'` 对应的 `handle.deferredMappingCount` 减 1，并在 `handle.isZombie && handle.deferredMappingCount === 0 && handle.pageTable.size === 0` 时销毁僵尸页表、释放 VPN 资源），最后唤醒仍在阻塞的 KSE | `IO_SYSCALL`（fd, length, cacheHit, pinUserBuf, tick） |
+| `sys_lock` / `sys_unlock` | `mutexName`（脚本锁名字符串） | **进程内作用域互斥锁**：内部锁表键为 `${pid}:${mutexName}`（锁表记录见 `MutexRecord`），不同进程同名 `lock1` 绝不互相阻塞。加锁时若锁空闲（`ownerTag === null`）直接把调用者执行流标签写入 `ownerTag` 并加入其 `heldMutexIds`（结果码 0 写 `lastSyscallResult`）；若已被持有则入 `waitQueue` 挂起当前执行实体（`blockReason='MUTEX_WAIT'`，记录 `waitingMutexId`，ULT 按 M:1 规则连带挂起宿主 KSE 并记 `blockedOnBehalfOfUtid`）。`UNLOCK` 强制校验调用者标签 === `ownerTag`，非持有者拒绝并计 `invalidLockOpCount`；合法解锁先从自己 `heldMutexIds` 删除该锁：① 若 `waitQueue` 非空，弹出队首等待者 `w`（锁保持占用态不置空）：`ownerTag` 直接设为 `w` 的执行流标签，把 `mutexId` 加入 `w` 的 `heldMutexIds`，清 `w` 的 `waitingMutexId = null` 与宿主 KSE 的 `blockedOnBehalfOfUtid`（ULT 唤醒其宿主 KSE 并由 `UltDispatcher` 优先调度该 UCB 收尾），将 `w` 对应 `pendingOp.pendingResult` 写为 `0`（或即时成功结果）并唤醒 `w`；② **仅当 `waitQueue` 为空时**才设 `ownerTag = null`、锁状态为 FREE | `LOCK` / `UNLOCK` / `LOCK_BLOCK` |
+| `sys_sem_wait` / `sys_sem_post` | `semName` | **进程内作用域计数信号量**：内部键为 `${pid}:${semName}`，计数 `count` 初始为非负整数。`SEM_WAIT`：`count > 0` 则 `count -= 1` 立即成功（结果码 0）；`count === 0` 则入 `waitQueue` 挂起执行实体并令 `blockReason='SEM_WAIT'`（**阻塞等待期间 `count` 保持 0 不再减**，ULT 按 M:1 规则连带挂起宿主）。`SEM_POST` **直接移交许可、杜绝两边重复减计数**：若 `waitQueue` 非空，弹出 FIFO 队首等待者 `w`，**`count` 保持不变（既不 +1 也不 -1，许可直接归 `w`）**，写 `w` 的 `pendingOp.pendingResult = 0`、清 `w` 的 `blockUntilTick`/宿主 `blockedOnBehalfOfUtid` 并唤醒（ULT 唤醒宿主后由 `UltDispatcher` 收尾到发起 UCB），`w` 恢复收尾只写结果、推进 `pc`、清 `pendingOp`，**绝不再次 `-1`**；仅当 `waitQueue` 为空时才执行 `count += 1`。进程退出只清理 `${pid}:` 前缀信号量项（已挂在信号量上的本进程等待者已由退出流程一并终止） | `SEM_WAIT` / `SEM_POST` |
 | `sys_queue_push` / `sys_queue_pop` | `queueName`, `handle` | **系统级全局命名 FIFO 队列**（队列名不带 pid，元素为 `blockId` 句柄整数）。**队列驻留期间句柄归内核队列对象持有**：`PUSH_Q` 校验 `block.dmaPinCount === 0`（DMA 钉住块禁止入队，拒绝并计 `busyFreeCount`）与移交合法性后，把原 `localVars` 对应变量置 0，将 `handleHolders` 置为 `{'QUEUE:' + queueName}`；`POP_Q` 先取出队首元素并做防御性校验：若块记录不存在或 `freed===true`，作为陈旧句柄直接丢弃并继续取下一个（无有效元素则按空队列阻塞规则处理）；若非共享块且接收者 `pid` 与块 `ownerPidForMapping` 不同，拒绝跨进程移交——将块**移到队尾**（所有权标签保持 `'QUEUE:'+queueName` 不变）、累加 `invalidFreeCount`、本次 `POP_Q` 返回空句柄 `0`（写入 `localVars[saveAs]=0` 继续执行下一条指令，既不改变块归属也绝不形成原地反复弹同一块的死循环）；否则将 `handleHolders` 置为 `{接收者标签}` 并正常返回 `blockId`。**队列驻留与持有态下 `handleHolders.size` 与 `BlockRecord.refCount` 恒为 1**。阻塞语义：队列空时执行 `POP_Q` 将当前执行流挂起（KSE 置 `BLOCKED`、`blockReason='QUEUE_WAIT'`，ULT 按 M:1 规则挂起宿主 KSE）；`PUSH_Q` 入队后只唤醒该队列上最早等待的 `QUEUE_WAIT` 实体，不替接收者弹出块，也不写接收者变量。被唤醒的 `POP_Q` 在恢复收尾阶段完成一次弹出、所有权标签更新、`saveAs` 写入和 `pc` 推进（FIFO 唤醒） | `QUEUE_TRANSFER`（blockId, fromTag, toTag） |
 | `sys_fiber_yield` | — | 主动让出当前载体预算给同载体其它就绪 Fiber，不进内核切换计数与债务 | 内部计 `fiberSwitchCount` |
 
@@ -354,11 +367,11 @@ export interface ExecContext {
 
 `IO_READ`、阻塞 `SOCK`、`LOCK`、`SEM_WAIT` 和空队列 `POP_Q` 都遵循“发起一次、恢复收尾一次”协议。
 
-1. 发起时为当前执行流递增 `nextOpSeq`，把系统调用名、参数快照、`saveResultAs`、恢复位置 `resumePc = pc + 1` 写入 `pendingOp`，然后只提交一次外部副作用并进入 `BLOCKED`。阻塞前 `pc` 不推进。
-2. IRQ1、IRQ2、解锁、信号量 post 或队列 push 完成等待操作时，把结果写入该执行流的 `pendingResult`，唤醒对应 KSE/UCB，但不再次调用原系统调用。
-3. 执行流恢复后，解释器只执行收尾函数，把结果写入 `lastSyscallResult` 和可选 `localVars[saveResultAs]`，推进到 `resumePc`，清除 `pendingOp`，再继续下一条指令。
-4. ULT 通过宿主 KSE 阻塞时，KSE 的 `blockedOnBehalfOfUtid` 必须保存发起 UCB 的 `utid`。唤醒时先恢复该 UCB 的收尾，其他 UCB 不重复执行原调用。
-5. `LOCK` 等待采用解锁时直接授予 FIFO 队首的规则，恢复收尾只确认授予结果。`POP_Q` 恢复收尾只弹出一次，`PUSH_Q` 不代替接收者消费队列元素。
+1. **归属上下文唯一铁律**：谁发起脚本指令，状态与 `pendingOp` 就存在谁的 `ExecContext` 里——ULT/Fiber 只存 `UCB.execContext`，KSE（KLT/KTHREAD/LWP 载体/主执行流）只存 `KSE.execContext`。宿主 `KSE` 阻塞时**只保存自身 `state='BLOCKED'`、`blockReason` 和 `blockedOnBehalfOfUtid`，绝不把 UCB 的 `pendingOp` 复制到 `KSE.execContext.pendingOp`**。发起时在所属 `ExecContext` 上递增 `nextOpSeq`，把系统调用名、参数快照、`saveResultAs`、`resumePc = pc + 1` 写入 `ctx.pendingOp`（`kind='BLOCKING_SYSCALL'`），然后只提交一次外部副作用并进入 `BLOCKED`。阻塞前 `pc` 不推进。
+2. IRQ1、IRQ2、解锁、信号量 post 或队列 push 完成等待操作时，定位到发起者 `ExecContext`（ULT 场景由宿主 `blockedOnBehalfOfUtid` 反查 UCB，取其 `ucb.execContext`），仅在 `ctx.pendingOp?.kind === 'BLOCKING_SYSCALL'` 时把结果写入 **`ctx.pendingOp.pendingResult`**，同时清除宿主侧 `blockedOnBehalfOfUtid` 等临时标记，唤醒对应 KSE（ULT 唤醒宿主后把该 UCB 放回就绪/优先收尾队列），但不再次调用原系统调用。
+3. 执行流恢复后（ULT 由 `UltDispatcher` 找到目标 UCB 并对其 `ucb.execContext` 调用 `stepContext` 的 pending 收尾分支），解释器只执行收尾函数：断言 `pendingOp.kind === 'BLOCKING_SYSCALL'`，把 `pendingOp.pendingResult` 写入该 `ctx.lastSyscallResult` 和可选 `localVars[saveResultAs]`，推进 `pc` 到 `resumePc`，清除 `ctx.pendingOp = null`，再继续下一条指令。
+4. ULT 通过宿主 KSE 阻塞时，`KSE.blockedOnBehalfOfUtid` 保存发起 UCB 的 `utid`；同一时刻宿主只承载一个未决内核阻塞（其余同组 UCB 因连带阻塞不再发起新内核阻塞 syscall）。唤醒时必须先对 `blockedOnBehalfOfUtid` 对应的 UCB `execContext` 执行恢复收尾，其他 UCB 不重复执行原调用，收尾后清 `blockedOnBehalfOfUtid = null`。
+5. `LOCK` 等待采用解锁时直接授予 FIFO 队首的规则（解锁侧已完成 `ownerTag`/`heldMutexIds` 移交并写好 `pendingResult = 0`），恢复收尾只确认结果、写 `lastSyscallResult`、推进 `pc` 和清 `pendingOp`，绝不重新抢锁。`SEM_WAIT` 同理（许可已在 post 侧直接移交，收尾绝不再减 `count`）。`POP_Q` 恢复收尾只弹出一次，`PUSH_Q` 不代替接收者消费队列元素。
 
 该协议适用于 OOM 重试和 `SPAWN_*` 栈重试的扩展状态。任何阻塞调用都不得通过重新执行原微指令来恢复。
 
@@ -416,7 +429,7 @@ export interface ExecContext {
    - **明确承认**：子页槽位搬移改变的是块记录的逻辑 `vaddr`（页内偏移或映射页变化），依靠**句柄间接寻址**对任务透明；如果是**独占整片组页迁移**（只搬整页，槽内字节偏移不变），则只改 `PTE[vpn].pfn = newPfn`，连逻辑 `vaddr` 都不变。答辩与文档中绝不把“靠句柄更新偏移”说成“裸指针虚拟地址不变”。
 5. **页归属与可搬移性约束（简化跨进程问题）**：
    - 非共享私有 Slab 页（`isShared=false` 且 `!isKernelOwned` 的槽）一个页片**只装同一个进程 `ownerPid` 的对象**；
-   - 共享对象 Slab 页（`ownerPid = -1` 标记共享页）只装 `isShared=true` 的块，映射统一登记在全局共享页表 `kernelSharedPageTable`（见第 6 条），且**不参与槽位合并腾空**（只靠所有权移交后释放或持有者清空自然腾空整片归还 FreePool），避免跨多进程私有页表改写复杂度；
+   - 共享对象 Slab 页（`ownerPid = -1` 标记共享页）只装 `isShared=true` 的块，映射统一登记在全局共享页表 `kernelSharedPageTable`（见第 6 条），且**不参与槽位合并腾空**（只靠所有权移交后释放或持有者清空自然腾空整片解绑并按 `poolMode` 归还：G3 回私有池、其余回公共 `FreePool`），避免跨多进程私有页表改写复杂度；
 6. **三类映射表与 `vpn` 号段严格隔离（彻底定死共享块/内核块查哪张表）**：系统中共有三张互不重叠的映射表，`BlockRecord` 用字段 `mappingScope` 显式指明本块查哪张表，任何块只登记在一张表中：
    - `mappingScope === 'PROCESS'`（普通非共享用户块、`isShared=false` 的用户栈块）：映射建在**所属进程 `pcb.pageTable` 与 `pcb.pfnToVpn`**（私有 `vpn` 号段 `1..399999`，单页槽映射取当前最小未占用 `vpn`，多页独占组取最低连续 `npages` 空闲 `vpn` 段；`recycleIfPageEmpty` 解绑时把 `vpn` 归还该进程 `vpn` 占用位图供复用，进程内 `pfn` 由 `pfnToVpn` 保证唯一映射无别名）。标准 MMU 寻址查该进程这张表。
    - `mappingScope === 'KERNEL_SHARED'`（**所有 `isShared === true` 的共享块**：既含共享 Slab 页里的槽对象，也含共享大对象独占片组）：映射统一建在**全局唯一共享映射表 `kernelSharedPageTable: Map<vpn, PageTableEntry>` 与全局反查表 `shmPfnToVpn: Map<pfn, number>`**，`vpn` 从**专用共享号段 `SHM_VPN_BASE = 700_000` 起按最低连续可用号分配、解绑归还位图复用**（号段固定 `700_000..999_999`，同时保证 `vaddr < 1_000_000*4096 < 2^32`，即便误用 `VA >>> 12` 也不会发生 32 位溢出截断，与任何私有段/内核段绝不重叠），共享页本身 `b.vaddr` 终身不搬移不变。因此无论句柄在同进程线程间还是跨进程队列移交，接收方凭句柄解析 `b.vaddr` 时都查这同一张全局共享页表，不存在“创建者 A 的页表里 `vpn` 在 B 进程里冲突或不存在”的问题。这是本模拟对全局共享内存映射的简化建模，已在文档坦诚声明。
@@ -537,7 +550,7 @@ I4（标准 MMU 页表、引用计数与字节区间一致）：
 
 - **`G3_FQ` 固定配额私有池专属不变量（G3 初始化即将 4096 片全分入各区私有池，公共 `FreePool` 恒为 0，区名下允许保有私有空闲片，故 G3 明确豁免 I2）**：
   - `owner[pfn]` 对 G3 恒为所属私有寿命区的数组索引 `0..K-1`（无论该区私有空闲片还是非空页均归本区私有池），各区私有池集合互斥且并集为全部 4096 片；`zones[z].ownedPfns` 仅收集该区**非空页**，各区另维护 `privateFreePfns(z)` 记录该区私有空闲片集合。
-  - **`I1-G3`（私有配额守恒）**：对每区 z，`|privateFreePfns(z)| + |ownedPfns(z)| + |infrastructureFreePfns(z)| + |infrastructureInUsePfns(z)| === quota_z`（K=3 为 1365/1366/1365）。基础设施集合只做独立账本，不参与业务选区；基础设施通道可以从所有区私有空闲片中按最小 PFN 租借，释放后回到对应来源区的 `infrastructureFreePfns(z)`。业务分配只能消耗 `privateFreePfns(targetZone)` 或在 `ownedPfns(targetZone)` 已有页内填槽，绝不可借用其它区私有片，`FreePool.size === 0`。
+  - **`I1-G3`（私有配额守恒，栈借用原池借还原池）**：对每区 z，`|privateFreePfns(z)| + |ownedPfns(z)| + |infrastructureInUsePfns(z)| === quota_z`（K=3 为 1365/1366/1365），且这三个集合**两两互斥**；各区全部成员合并恰好覆盖 `owner[pfn] === zIndex` 的全部页片，`owner[pfn]` 在 G3 全生命周期从不改变，公共 `FreePool.size === 0`（**彻底删除 `infrastructureFreePfns` 中转集合，不存在该字段**）。**业务分配**只能消耗 `privateFreePfns(targetZone)` 或在 `ownedPfns(targetZone)` 已有业务未满页内填槽，绝不跨区借用其它区私有片做业务分配。**基础设施栈通道**（`USER_STACK`/`KERNEL_STACK`）在 G3 下从全部区的 `privateFreePfns` **并集**中取当前最小的 `npages` 个 PFN（已全部借出的片不在 `privateFreePfns` 中，自然跳过；总借出片不足 `npages` 时本次栈分配失败，交 `pendingSpawnQueue`/`SPAWN_STACK_RETRY` 固定重试）：逐片从它所在来源区 `privateFreePfns(originZone)` 移除、加入 `infrastructureInUsePfns(originZone)`，并设全局 `infraOriginZone[pfn] = originZoneIndex`（长度 4096 的 `Int16Array`，初始 -1）。由于 Frame-Group 离散物理片独立映射到连续 `vpn` 段，同一栈块各片允许来自不同来源区，每片独立记自己的 `infraOriginZone[pfn]`；栈组释放时逐片按 `infraOriginZone[pfn]` **原路归还 `privateFreePfns[infraOriginZone[pfn]]`**、从对应 `infrastructureInUsePfns` 移除并复位 `infraOriginZone[pfn] = -1`，绝不进入公共 `FreePool`，全程 `owner[pfn]` 不变。注意：G3 栈页不放入 `ownedPfns(z)`，也不创建 `SlabPageInfo`（属 Frame-Group 独占组）。
   - **`I2-G3`（区非空页纯度）**：`ownedPfns(z)` 内每页 `liveObjects >= 1`；页 `liveSlots` 归 0 时**立即解绑该页的进程私有 `PTE`/`pfnToVpn` 映射并销毁槽位结构**，但该物理片**不退公共 `FreePool`**，而是从 `ownedPfns(z)` 移入 `privateFreePfns(z)` 留在本区私有池（下次本区领新片时重新绑定新槽位结构与新 `vpn`）。I3（按上述 G3 `owner` 编码理解）与 I4（页表映射、区间无重叠与句柄/DMA 计数一致性）对 G3 同样强制成立。
   - `verifyInvariants('fast'|'deep')` 按当前策略模式自动选择 `G4/A*`（I1~I4）、`G3`（I1-G3/I2-G3/I3/I4）或 `G1/G2/G6`（`owner=-2` 通用守恒 + 空页即解绑还池）三套校验分支，互不误报。
 
@@ -552,9 +565,11 @@ I4（标准 MMU 页表、引用计数与字节区间一致）：
   + emptySlotBytes（Σ 非空 Slab 页 (totalSlots - liveSlots) * slotSize）
   + bigTailWasteBytes（Σ 独占整片组块 (npages*4096 - sizeBytes)）
   + freePoolFrames * 4096（公共空闲片池总字节）
-   + g3PrivateFreeBytes（G3 专属项：Σ_z |privateFreePfns(z)| * 4096；基础设施空闲与在用栈页另列，不混入业务区碎片指标）
+   + g3PrivateFreeBytes（G3 专属项：Σ_z |privateFreePfns(z)| * 4096，非 G3 模式恒为 0；基础设施在用的栈页本身是未释放独占 Frame-Group 块，其全部页字节已按 sizeBytes 完整计入 livePayloadBytes 且 bigTailWasteBytes 为 0，绝不能再单列加一次）
   = 4096 * 4096 = 16777216（16MB 整）
   ```
+
+  **G3 一片栈页的生命周期状态表（原路借还，无单向漏斗）**：`来源区 z 的 privateFreePfns` —（栈借用：移入 `infrastructureInUsePfns(z)`、记 `infraOriginZone[pfn]=z`，`owner[pfn]` 仍为 `z`）→ `来源区 z 的 infrastructureInUsePfns` —（栈块销毁解绑：移回 `privateFreePfns(z)`、`infraOriginZone[pfn]` 复位 -1）→ 回到 `来源区 z 的 privateFreePfns`。不变量：`|privateFreePfns| + |ownedPfns| + |infrastructureInUsePfns| === quota_z`，公共 `FreePool` 恒为 0；业务区可自由支配的空闲+非空片数 `|privateFreePfns| + |ownedPfns|` 在一轮借还后严格恢复原值（绝不递减）。
 - **自检器 `verifyInvariants(mode)` 性能分级（防止拖慢实验）**：
   - `mode = 'fast'`（O(1) 增量标量守恒 + 本次操作触碰页的局部校验，日常跑批每次操作后开启）：由 `pool.ts` 每次 `owner[pfn]` 翻转时维护增量标量 `freePoolCount`、`totalOwnedCount` 与总活槽计数，核对 `freePoolCount + totalOwnedCount === 4096`（G3 分支核对各区私有配额之和），并**只检查本次分配/释放/搬移触碰的页**满足非空归属与页表 `refCount` 同步约束（不遍历全部存活块）。全局 I1/I2/I3 由“所有状态变更必须经统一原语且每次操作局部校验通过”归纳保证；全表无遗漏证明由 `deep` 模式负责；
   - `mode = 'deep'`（O(N) 全表扫描，核对全部 I1~I4 及页表 `PA` 公式与虚拟字节区间不相交、字节守恒式）：在单元测试中每 **1000 次**随机操作执行一次，或测试收尾执行一次；无头批量实验中默认关 deep 扫描，只跑 `fast` 增量自检 + 每局结束跑一次 deep 结算自检。
@@ -590,7 +605,7 @@ export interface ZoneConfig {
 }
 ```
 
-`zones` 容器为 `zones: ZoneRuntime[]`（B 维护），每个 `ZoneRuntime` 含：`cfg: ZoneConfig`、`ownedPfns: Set<number>`（名下非空页集合）、`slabPagesByClass: Map<number, Set<number>>`（按槽尺寸档索引的页集合）、`partialPagesBySite: Map<string, Set<number>>`（按 `allocSiteId` 聚簇键索引的未满页集合）、`infrastructureFreePfns: Set<number>` 与 `infrastructureInUsePfns: Set<number>`（G3 的基础设施栈页来源区账本，不参与业务选区）。
+`zones` 容器为 `zones: ZoneRuntime[]`（B 维护），每个 `ZoneRuntime` 含：`cfg: ZoneConfig`、`ownedPfns: Set<number>`（名下非空页集合：G4/A* 含该区业务页、内核缓冲与落在 `fallbackZoneId` 的栈页；G3 只含本区非空业务/内核缓冲页，**不含基础设施借出的栈页**）、`slabPagesByClass: Map<number, Set<number>>`（按槽尺寸档索引的页集合）、`partialPagesBySite: Map<string, Set<number>>`（按 `allocSiteId` 聚簇键索引的未满页集合）、`infrastructureInUsePfns: Set<number>`（仅 G3 使用：记录从本区 `privateFreePfns` 借出尚未归还的基础设施栈页片，释放时原路归还本区 `privateFreePfns`；G4/A* 下恒为空集）。全局另配 `infraOriginZone: Int16Array(4096)`（初始全 -1，仅 G3 栈借出期间记来源区索引）。
 
 **三套可配区域数组（`presets.ts` 中冻结定义）**：
 
@@ -612,7 +627,7 @@ export interface ZoneConfig {
 | `SLOW`（且 `pSlowPermille >= 820`） | 倾向慢区 `Z_SLOW` | 倾向慢区 `Z_SLOW` | 高置信细分倾向超慢区 `Z_USLOW`（普通置信 SLOW 倾向 `Z_SLOW`） |
 | `NORMAL` / `UNKNOWN` | 倾向普通区 `Z_NORMAL` | `NORMAL` 略偏慢侧，`UNKNOWN` 倾向慢区（防快区积压） | 倾向普通区 `Z_NORMAL` |
 
-（特殊铁律：`channel='KERNEL_STACK'` 与 `channel='USER_STACK'` 走动态基础设施池。其它中性内核缓冲使用 `fallbackZoneId`，K=2 为 `Z_SLOW`，K=3/5 为 `Z_NORMAL`。）
+（特殊铁律：`channel='KERNEL_STACK'` 与 `channel='USER_STACK'` 走基础设施栈通道 `allocStackGroup`，按 4.4/4.5 的 `poolMode` 原池借还或公共池规则取片，**跳过 6.3 业务选页流程**。其它中性内核缓冲（`KERNEL_BUFFER`，4096B Frame-Group）使用 `fallbackZoneId`，K=2 为 `Z_SLOW`、K=3/5 为 `Z_NORMAL`，G3 下从 `privateFreePfns[fallbackZoneId]` 领片。）
 
 ### 4.4 区内页片组织：两层对象粒度与寿命分流作用域说明
 
@@ -638,7 +653,7 @@ export interface SlabPageInfo {
   pageKind: PageKind;          // 'USER_PRIVATE' | 'USER_SHARED' | 'KERNEL'：选页候选过滤直接按本字段匹配，无需扫描页内块反查
   slotSize: number;            // 本片唯一尺寸档（64/128/256/512/1024/2048）
   totalSlots: number;          // 总槽数（64/32/16/8/4/2）
-  liveSlots: number;           // 当前存活槽位数（>=1；一旦归 0 立即销毁本结构并归还 FreePool）
+  liveSlots: number;           // 当前存活槽位数（>=1；一旦归 0 立即销毁本结构并按 poolMode 归还：G3 回本区 privateFreePfns、其余模式回公共 FreePool）
   pinnedSlotCount: number;     // 页内 dmaPinCount > 0 的存活槽位数（整数，初始 0；只在单块 dmaPinCount 发生 0→1 或 1→0 跳变时增减，> 0 禁止本片参与合并腾空）
   slotBlocks: Int32Array;      // 每个槽对应的存活 blockId（空槽为 0，blockId 从 1 起编号）
   clusterSiteId: string;       // 本片建立时触发领片的首个块的 allocSiteId（用于同代码上下文聚簇索引）
@@ -650,13 +665,13 @@ export interface SlabPageInfo {
 - **页片生命周期**：
   - 领新片：从 `FreePool` 领出 1 片 → 分区模式设 `owner[pfn] = targetZone` 并 `Owned_z.add(pfn)`（G1/G2/G6 全局混放模式设 `owner[pfn] = -2`，不写入任何 `Owned_z`）→ 初始化 `SlabPageInfo`（写入 `clusterSiteId` 与 `pageLifeClass`）→ 放入第一个槽；
   - 部分释放：`sys_free` 释放某槽 → `slotBlocks[s] = 0`，`liveSlots--`。若 `liveSlots >= 1`，页片保留在本区 `Owned_z`（成为 partial 半满页，可能产生滞留）；
-  - **整片腾空归还（计数层 `shrink`，统一函数 `recycleIfPageEmpty`）**：任何释放或搬移操作导致 `liveSlots` 降为 `0` 时，必须按固定顺序调用统一回收函数：① 从该页对应的映射表（按页的映射类型取 `pcb.pageTable` / `kernelSharedPageTable` / `kernelPageTable`）删除 `pageTable.delete(vpn)` 并同步删除反查表 `pfnToVpn.delete(pfn)`（此时必有 `PTE.refCount === 0`）；② 销毁 `SlabPageInfo` 并从尺寸档与站点索引中移除；③ 按 `poolMode` 回收：G3 从 `ownedPfns` 删除并加入同区 `privateFreePfns[z]`，保留 `owner[pfn] = zIndex`；G4/A* 从 `ownedPfns` 删除、设 `owner[pfn] = -1` 并调用唯一底层函数 `returnFrameToPublicPool(pfn)`；基础设施通道同样调用 `returnFrameToPublicPool(pfn)`；④ 仅当实际进入公共 `FreePool` 时累计 `pageRecycleCount++`与 `slabPagesRecycled++`（Slab 页整片腾空退出占用态的次数，G3 腾空转本区私有空闲池时亦累计本指标）并发送 UI 事件。**任何路径下物理片进 `FreePool` 前都必须已完成第 ① 步解绑，绝不留幽灵 `PTE`。**
+  - **整片腾空归还（计数层 `shrink`，仅针对 Slab 页的统一函数 `recycleIfPageEmpty`）**：任何释放或搬移操作导致 Slab 页 `liveSlots` 降为 `0` 时，必须按固定顺序调用统一回收函数：① 从该页对应的映射表（按页的映射类型取 `pcb.pageTable` / `kernelSharedPageTable` / `kernelPageTable` 及对应反查表）删除 `pageTable.delete(vpn)`、同步删除反查表项并在对应 `vpn` 占用位图中归还该 `vpn` 位（此时必有 `PTE.refCount === 0`）；② 销毁 `SlabPageInfo` 并从 `ownedPfns`、尺寸档与站点索引中移除；③ 按 `poolMode` 归还片源：G3 将 `pfn` 加入本区 `privateFreePfns[z]`，保持 `owner[pfn] = zIndex` 不变；G4/A* 设 `owner[pfn] = -1` 并调用唯一底层函数 `returnFrameToPublicPool(pfn)`（G1/G2/G6 无 `ownedPfns`，设 `owner[pfn] = -1` 后同样回公共池）；④ 指标分开计数：**只要 Slab 页由非空变为完全腾空退出占用态就执行 `slabPagesRecycled++`**（含 G3 转本区 `privateFreePfns` 的情况）；**只有物理片实际进入公共 `FreePool` 时才逐片执行 `pageRecycleCount++`**（G3 回本区私有池绝不加 `pageRecycleCount`），并发送 UI 事件。**任何路径下物理片进 `FreePool` 前都必须已完成第 ① 步解绑与位图归还，绝不留幽灵 `PTE`。**（独占 Frame-Group 块不建 `SlabPageInfo`、不调本函数，其腾空解绑走下方 `recycleFrameGroupBlock`。）
 
 #### 2. 中大对象（`sizeBytes > 2048`）与内核页缓存 → 独占整组页片（Frame-Group）——页表离散映射
 
 - 需要 `npages = ceil(sizeBytes/4096)` 个**离散物理页片**（不要求 PFN 连续，如 3KB→1 片，5KB→2 片，16KB→4 片，64KB→16 片；页缓存 4096B→1 片）。
 - 从 `FreePool` 领取 `npages` 个最小可用 PFN（或当 `FreePool` 不足先走 6.4 救急链），标记 `owner[pfn] = targetZone`，每片在块存活期间**专属于这一个块**（不切槽给别的块，故每片 `liveObjects = 1` 满足 I2！）。页表映射为连续虚拟页段 `vpnBase..vpnBase+npages-1` 到这些离散 PFN 的一一映射（`vaddr = vpnBase*4096`）。
-- 释放时这 `npages` 个物理页片**整批立即归还 `FreePool`**（不私留）。
+- **独占 Frame-Group 统一释放函数 `recycleFrameGroupBlock(b)`**：先删除 `vpnBase..vpnBase+vpnCount-1` 全部 `npages` 个 `PTE`、同步清理对应反查表（`pfnToVpn` / `kernelPfnToVpn` / `shmPfnToVpn`）并在对应 `vpn` 占用位图中归还全部 `npages` 个连续位，然后将块记录标记释放；物理片按 `poolMode` 与块类别归还：① **G3（`poolMode === 'G3_QUOTA'`）**：普通业务/内核缓冲组页（属 `ownedPfns`）从 `ownedPfns` 移除并回本区 `privateFreePfns`（保持 `owner[pfn]` 为本区索引）；栈组页（在 `infrastructureInUsePfns` 中且 `infraOriginZone[pfn] >= 0`）从对应来源区 `infrastructureInUsePfns[infraOriginZone[pfn]]` 移除、复位 `infraOriginZone[pfn]` 并回 **`privateFreePfns[该来源区]`**（先把该区索引存入局部变量再复位 `-1`）（原路原池归还，绝不进公共 `FreePool`）；② **G4/A*（`poolMode === 'LIFETIME_ZONES'`）**：从 `ownedPfns` 移除（栈页即在 `fallbackZoneId` 的 `ownedPfns` 中），设 `owner[pfn] = -1` 并回公共 `FreePool`，同时 `pageRecycleCount++`；③ **G1/G2/G6（`poolMode === 'GLOBAL'`）**：设 `owner[pfn] = -1` 并回公共 `FreePool`，同时 `pageRecycleCount++`。
 
 #### 3. 寿命分流物理作用域的明确声明（防评委追问“大对象路由有什么用”）
 
@@ -665,9 +680,9 @@ export interface SlabPageInfo {
 
 ### 4.5 共享内存与内核栈的归属规则（不单列固定物理分区）
 
-1. **跨线程/跨进程共享对象（`isShared=true`）**：在分区模式下按推断寿命进入寿命标签区（`UNKNOWN` 倾向 `Z_NORMAL`），放进共享 Slab 页（小对象）或独占片组（大对象），`mappingScope = 'KERNEL_SHARED'`，统一在全局共享页表 `kernelSharedPageTable` 映射 `b.vaddr`（任何进程持句柄都查这张表做标准 MMU 翻译）。释放安全靠 `handleHolders` 所有权移交机制（`BlockRecord.refCount === handleHolders.size` 恒为 1；支持跨线程移交后由消费者线程释放生产者传来的块，记 `crossThreadFreeCount`）。共享 Slab 页不参与槽位搬移整理，完全腾空时走统一回收函数立即整片解绑并归还公共池。
-2. **内核栈（`channel='KERNEL_STACK'`，`isKernelStack=true`，16KB = 4 片组）**：从动态基础设施池以独占 4 片组分配，映射建在 `kernelPageTable`（地图上深蓝叠细斜线标识），所属 KSE 退出时立即释放归还公共池。基础设施池不占 G3 业务区配额。
-3. **内核页缓存与 Socket 内核缓冲（`isKernelOwned=true`）**：`mappingScope = 'KERNEL'`（映射建在 `kernelPageTable`），由内核锚点管理生命周期（`close(fd)` 归零 `closeAnchor` 回收，或 `FreePool` 缺片救急时按需 LRU 回收），`sys_free` 用户通道调用非法；释放后解绑 `kernelPageTable` 并将物理片立即归还 `FreePool`。
+1. **跨线程/跨进程共享对象（`isShared=true`）**：在分区模式下按推断寿命进入寿命标签区（`UNKNOWN` 倾向 `Z_NORMAL`），放进共享 Slab 页（小对象）或独占片组（大对象），`mappingScope = 'KERNEL_SHARED'`，统一在全局共享页表 `kernelSharedPageTable` 映射 `b.vaddr`（任何进程持句柄都查这张表做标准 MMU 翻译）。释放安全靠 `handleHolders` 所有权移交机制（`BlockRecord.refCount === handleHolders.size` 恒为 1；支持跨线程移交后由消费者线程释放生产者传来的块，记 `crossThreadFreeCount`）。共享 Slab 页不参与槽位搬移整理，完全腾空时走统一回收函数立即整片解绑并按 `poolMode` 归还（G3 回本区 `privateFreePfns`，其余模式回公共池）。
+2. **内核栈与用户栈（`channel='KERNEL_STACK'` 与 `channel='USER_STACK'`）**：均为 `Frame-Group` 独占片组（内核栈 4 片 `sizeBytes=16384`、用户栈 2 片 `sizeBytes=8192`），内核栈映射建在 `kernelPageTable`、用户栈映射建在所属进程私有 `pageTable`，不建 `SlabPageInfo`、不发业务寿命学习事件、不参与 `defrag`（`pageKind` 非 `'USER_PRIVATE'` Slab 业务页）。**栈通道取片规则（`allocStackGroup`，先于 6.3 业务分支执行）**：G3 从各区 `privateFreePfns` 整组借出并记入来源区 `infrastructureInUsePfns` 与 `infraOriginZone`（规则见 4.2 I1-G3）；G4/A* 从公共 `FreePool` 取最小 PFN 的 `npages` 片，归属 `fallbackZoneId` 并加入 `ownedPfns(fallbackZoneId)`、`owner[pfn]` 设对应区索引（非空页 `liveObjects=1`，严格满足 I1/I3）；G1/G2/G6 从 `FreePool` 取片标 `owner=-2`。释放统一走 `freeBlockInternal` → `recycleFrameGroupBlock` 按上述 `poolMode` 原路归还（地图上栈页可在归属区色上叠细斜线并用 `flagBits` 位 `1`/`16` 标识）。
+3. **内核页缓存与 Socket 内核缓冲（`isKernelOwned=true`）**：`mappingScope = 'KERNEL'`（映射建在 `kernelPageTable`），由内核锚点管理生命周期（`close(fd)` 归零 `closeAnchor` 回收，或 `FreePool` 缺片救急时按需 LRU 回收），`sys_free` 用户通道调用非法；释放后解绑 `kernelPageTable` 并将物理片按 `poolMode` 归还（G3 回所属区 `privateFreePfns`，G4/A* 与 G1/G2/G6 回 `FreePool`）。
 
 ### 4.6 BlockRecord 结构（适配标准页表与句柄间接寻址）
 
@@ -734,7 +749,7 @@ export interface BlockRecord {
 | `FD_CHANGE` | 句柄增删或 socket 连接状态变化 | `pid, listenFdCount, activeSocketFdCount, regularFileFdCount, tick` |
 | `KERNEL_TASK` | 内核守护线程执行内部任务 | `kseId, action ('FLUSH_PAGE'/'SCAN_RECLAIM'/'IDLE_SLEEP'), tick` |
 
-`allocSiteId` 生成规范：脚本装载器先遍历**未展开的原始静态指令**，为每条指令生成固定 `siteTag`。随后 `LOOP` 只复制 `LoadedInstr { instr, siteTag }`，展开数组下标只用于 `pc`，不写入站点键。执行 `sys_alloc` 时统一计算 `allocSiteId = currentFunc + '@' + currentLoadedInstr.siteTag`，绝不拼循环次数、PID 或动态 `pc`。场景模板导出以下常量并由单测复用：`SITE_S2_SLOW = 'slow_alloc@S2_A'`、`SITE_S2_FAST = 'fast_alloc@S2_B'`、`SITE_S4_FAST = 'ctx_fast@S4'`、`SITE_S4_SLOW = 'ctx_slow@S4'`、`SITE_S6_BIZ = 'biz_buf@S6_SAME_SITE'`。装载器对常量做一次反向断言，确保 `currentFunc + '@' + siteTag` 能生成它们。**硬规范**：同一原始静态指令在任意 LOOP 迭代、任意进程或线程执行时都命中同一个 `allocSiteId`。
+`allocSiteId` 生成规范（`types.ts` 或 `templates.ts` 导出 `buildAllocSiteId`）：装载器先遍历**未展开的原始静态指令**，在每个函数 `func` 的原始指令数组内按静态下标 `k = 0, 1, 2, ...` 为每条原始指令分配不可变 `siteTag = 'N' + k`（即 `'N0'`, `'N1'`, …）。随后 `LOOP` 只复制 `LoadedInstr { instr, siteTag }`，展开数组下标只用于 `pc`，绝不写入站点键。执行脚本内 `sys_alloc` 时统一计算 `allocSiteId = buildAllocSiteId(currentFunc, currentLoadedInstr.siteTag)`（即 `` `${currentFunc}@${siteTag}` ``），绝不拼循环次数、PID 或动态 `pc`。**场景导出常量在 `templates.ts` 模块初始化时由模板真实装载结果计算生成，禁止手写固定字符串**：5 个常量对应的固定函数名与定位规则写死为——`SITE_S2_SLOW` → `currentFunc='slow_session_work'`、`SITE_S2_FAST` → `currentFunc='fast_parse_loop'`、`SITE_S4_FAST` → `currentFunc='ctx_fast'`、`SITE_S4_SLOW` → `currentFunc='ctx_slow'`、`SITE_S6_BIZ` → `currentFunc='biz_buf'`；在对应函数的**原始未展开指令数组**中找到指定的目标 `MALLOC` 静态下标 `k`（模板中每个目标函数只含 1 条业务 `MALLOC` 主节点，装载器断言恰好找到 1 个），取其 `siteTag='N'+k`，导出 `SITE_S2_SLOW = buildAllocSiteId('slow_session_work', siteTag)` 等常量，并统一导出 `getTemplateSites()` 返回这 5 个值。场景生成器、BatchArrivalPlan、单测和离线相位评测一律引用这些导出常量，单测断言 5 个常量互不相同且等于运行时真实观测到的对应 `allocSiteId`（用真实事件核对，不做字面量反向硬编码断言）。**硬规范**：同一原始静态指令在任意 LOOP 迭代、任意进程或线程执行时都命中同一个 `allocSiteId`。
 
 - **模型能力边界声明（写进局限页）**：本方案以**静态代码调用点 `allocSiteId`** 为最小画像粒度，假设同一调用点产生的对象在稳态下寿命分布近似同质，或随业务相位整体变化。同一时刻无规律混发半长和半短双峰对象仍属于已知边界情况。
 
@@ -846,7 +861,7 @@ Monitor 为每个活跃进程维护纯观测统计：
 
 1. **内核自有资源伴随内存（受 `enable_anchor_bind` 管辖；内核有权安全回收，逻辑 UAF 为 0）**：
    - 文件页缓存块（锚点 `INODE_CACHE`）与 Socket 内核缓冲（锚点 `SOCKET_BUF`）。
-   - 当 fd 引用归零 `close(fd)` 或连接断开时（这部分属 fd 语义回收，即使关开关也保留基本语义——见 6.5 开关定义），内核回收其名下 `dmaPinCount === 0` 的干净页缓存块和排空 socket 缓冲（走正常释放流程，**这些物理页片解绑后立刻归还公共片池 FreePool**）。
+   - 当 fd 引用归零 `close(fd)` 或连接断开时（这部分属 fd 语义回收，即使关开关也保留基本语义——见 6.5 开关定义），内核回收其名下 `dmaPinCount === 0` 的干净页缓存块和排空 socket 缓冲（走正常释放流程，**这些物理页片解绑后立刻按 `poolMode` 归还（非 G3 回公共片池 `FreePool`，G3 回所属区私有池）**）。
    - **缺片按需 LRU（砍掉每 tick 后台周期扫描以保工期，统一由 `enable_anchor_bind` 控制）**：仅在 `FreePool` 缺片救急（6.4 第 1 步）或 `FreePool` 低于低水位阈值（如 `< 256` 片且距上次扫描 ≥200 tick）时，内核扫描一次页缓存表按 LRU 回收 `dirty == false && dmaPinCount === 0` 的干净页缓存块腾出完整物理片。这属于内核回收自有缓冲，绝不碰用户私有块；`enable_anchor_bind = 0`（消融 A3）时不做缺片按需 LRU，只保留 `close(fd)` 归零回收。
 2. **用户对象锚点的职责边界（精简跨层耦合）**：用户块本身的生命周期完全由句柄所有权账本（`handleHolders`）管理，**绝不因锚点关闭而提前释放**。为避免跨层资源上下文耦合与实现分叉，用户侧资源锚点**不作为 6.3 选页排序键参与聚簇**（页内聚簇统一由寿命档 `pageLifeClass` 与调用上下文 `allocSiteId` 承担）；`enable_anchor_bind` 开关只管辖上述内核自有页缓存/Socket 缓冲的缺片按需 LRU 回收。
 
@@ -888,7 +903,7 @@ export interface AllocDecision {
 ### 6.2 第一步：主观寿命选区（快区 / 普通区 / 慢区 怎么选）
 
 1. **铁律优先**（先于寿命打分）：
-   - `req.channel === 'KERNEL_STACK' || req.channel === 'USER_STACK'` → 走动态基础设施池，不进入寿命区评分，`reasonCode = RC_STACK_INFRA`；
+   - `req.channel === 'KERNEL_STACK' || req.channel === 'USER_STACK'` → 走基础设施栈通道 `allocStackGroup`（G3 原池借还 `privateFreePfns`、G4/A* 落 `fallbackZoneId` 非空页、G1/G2/G6 走 `FreePool`），不进入寿命区评分，内部选片直接生成 `reasonCode = RC_STACK_INFRA` 的决策记录供日志展示，不经过业务 `selectZone`；
    - `req.channel === 'KERNEL_BUFFER' || req.isKernelOwned == true`（内核页缓存/套接字缓冲） → 选定当前配置的 `fallbackZoneId`，`reasonCode = RC_KERNEL_CACHE`。
 2. **唯一权威选区函数 `selectZone()`（K=2/3/5 共用同一打分框架，G3 与 G4 完全一致调用）**：
 
@@ -932,7 +947,9 @@ export interface AllocDecision {
 
 > **适用范围声明**：本节“寿命区边界 + `pageLifeClass` 过滤 + 寿命标签打分”流程**只适用于划分寿命标签区的策略（G3、G4 与分区类消融 A1–A5）**。对照基线 `G1_FF`、`G2_BF`（纯 FF/BF）与 `G6_SITE_ONLY`（纯站点聚簇、无寿命区）**不走本节流程**，严格按 6.5 节给出的各自专用选页伪代码执行——特别是 G6 不会把 `lifeClass` 当 `UNKNOWN` 传进本节来触发“第一键关闭”，否则 G6 会退化成 G2。**G3 片源口径统一说明**：本节及 6.3 情况 B、6.4 中凡写从 `FreePool` 领新片处，对 `G3` 一律读作从本区私有空闲池 `privateFreePfns[targetZone]` 领片（公共 `FreePool` 在 G3 下不参与分配）。
 
-`targetZoneId` 选定后，在该区内分配页内空间（所有区底层页片都来自同一个 `FreePool`）：
+**前置分支（先于情况 A/B）**：若 `req.channel === 'USER_STACK' || req.channel === 'KERNEL_STACK'`，直接调用 `allocStackGroup(req)`（Frame-Group 2/4 片，规则见 4.5 第 2 条）并返回，绝不进入下面的寿命 Slab 选页或业务 OOM 流程（栈不足由 `pendingSpawnQueue`/`SPAWN_STACK_RETRY` 处理）。`KERNEL_BUFFER`（内核页缓存 4096B 独占 1 片）与 `sizeBytes > 2048` 业务对象走情况 B 独占整片组（G3 下统一从 `privateFreePfns[targetZone]` 领片）。
+
+`targetZoneId` 选定后，在该区内分配页内空间（G4/A* 底层新片来自公共 `FreePool`，G3 来自本区 `privateFreePfns`）：
 
 #### 情况 A：小对象（`sizeBytes <= 2048`，归尺寸档 `slotSize`）
 
@@ -967,15 +984,15 @@ export interface AllocDecision {
 
 ### 6.4 第三步：公共空闲片池（FreePool）耗尽时的主观救急腾空、页表同步解绑与真 CPU 扣费
 
-当公共空闲片池领不出足够页片时（G3 下指本区私有空闲池 `privateFreePfns[targetZone]` 领不出足够页片，且救急仅限本区配额范围、绝不跨区借片），按以下固定优先级尝试自救（由 B 的 `manager.ts` 执行，`PolicyEngine` 只给 `requestPageMerge` 建议）：
+当公共空闲片池领不出足够页片时（G3 下指本区私有空闲池 `privateFreePfns[targetZone]` 领不出足够业务页片，且**业务救急仅限本区配额范围、业务数据页绝不跨区借用私有空闲片**——基础设施栈通道的临时借片原池归还不属于业务配额挪用），按以下固定优先级尝试自救（由 B 的 `manager.ts` 执行，`PolicyEngine` 只给 `requestPageMerge` 建议）：
 
 1. **内核页缓存按需 LRU 回收（通过总装层注入回调，绝不跨模块直改 A 的表）**：
    B 的 `MemoryManager` 在缺片时检查自身构造注入的开关视图/回调（总装层已按当前策略真值表决定是否允许缓存回收，见 9.4 注入说明），需要回收时调用构造注入的窄回调 **`reclaimCleanPageCache(targetFrames: number): number`**（由 `kernel.ts` 连接到 A 的 `devices.ts` 实现）。A 在回调内按 LRU 顺序挑选 `dirty === false` 且所在块无 DMA 钉住的页缓存项，逐项先删 `pageCache` 索引、再调 `kernelFreeInternal` 释放物理页，返回实际腾出的可用页片数（G3 下释放的页片归还本区私有池，G4/A* 下归还公共 `FreePool`）。直到腾出足够片数或无可回收干净缓存。
 
 2. **非共享半满页片合并腾空整理（仅当 `enable_compaction == 1` 时；`G1_FF` 与 `G2_BF` 此开关为 0 从不进入本步）**：
-   - **可选源页范围（严格安全边界）**：只在 `page.pageKind === 'USER_PRIVATE'`、`page.mappingScope === 'PROCESS'` 且 `page.pinnedSlotCount === 0`（页内没有任何 `dmaPinCount > 0` 的钉住槽）的页中挑选；共享页、内核页、非进程映射页和含钉住槽的页一律不动。`isSharedPage` 仅为兼容展示字段，不参与安全判断。源页占用率条件统一改为按槽数比例 **`liveSlots * 2 <= totalSlots`（即占用率 ≤50% 的半满页）**，并按 `liveSlots` 从小到大排序优先挑残留最少的页（避免固定 `liveSlots<=8` 阈值把 64B 档占 20~32 槽的大量可腾空页永远排除在外）；同时设**单次整理总搬移槽位预算 `maxMovedSlotsPerPass = 64`**（与单次最多腾空 16 页上限同时生效）。
+   - **可选源页范围（严格安全边界）**：只在 `page.pageKind === 'USER_PRIVATE'` 且 `page.pinnedSlotCount === 0`（**`SlabPageInfo` 接口没有 `mappingScope` 字段，严禁在页对象上引用它**；`pageKind === 'USER_PRIVATE'` 在 6.3 建页规则下已严格等价于映射建在进程私有页表 `mappingScope='PROCESS'`，无需也不可加冗余字段）（页内没有任何 `dmaPinCount > 0` 的钉住槽）的页中挑选；共享页、内核页、非进程映射页和含钉住槽的页一律不动。`isSharedPage` 仅为兼容展示字段，不参与安全判断。源页占用率条件统一改为按槽数比例 **`liveSlots * 2 <= totalSlots`（即占用率 ≤50% 的半满页）**，并按 `liveSlots` 从小到大排序优先挑残留最少的页（避免固定 `liveSlots<=8` 阈值把 64B 档占 20~32 槽的大量可腾空页永远排除在外）；同时设**单次整理总搬移槽位预算 `maxMovedSlotsPerPass = 64`**（与单次最多腾空 16 页上限同时生效）。
    - **目标页兼容条件**：
-     - 公共条件：显式 **`target.pfn !== source.pfn`**（目标页绝不能是源页自身，否则 `vpn_old !== vpn_new` 断言必失败！），且 `target` 不属于本轮已被选定为待腾空源页的页面集合（防止刚搬进目标页的内容下一轮又被当源页搬回造成抖动与重复扣费）；`target.pageKind === 'USER_PRIVATE'`、`target.mappingScope === 'PROCESS'`、`target.ownerPid === source.ownerPid`（同一进程！不跨私有页纯度边界）、`target.slotSize === source.slotSize`（同尺寸档）、`target.pinnedSlotCount === 0`、`target.liveSlots < target.totalSlots`（未满）；
+     - 公共条件：显式 **`target.pfn !== source.pfn`**（目标页绝不能是源页自身，否则 `vpn_old !== vpn_new` 断言必失败！），且 `target` 不属于本轮已被选定为待腾空源页的页面集合（防止刚搬进目标页的内容下一轮又被当源页搬回造成抖动与重复扣费）；`target.pageKind === 'USER_PRIVATE'`、`target.ownerPid === source.ownerPid`（同一进程！不跨私有页纯度边界）、`target.slotSize === source.slotSize`（同尺寸档）、`target.pinnedSlotCount === 0`、`target.liveSlots < target.totalSlots`（未满）；
      - **分区策略（G3/G4/A*）额外条件**：`target` 与 `source` 必须在**同一个寿命区 `targetZone`** 内，且 `target.pageLifeClass === source.pageLifeClass`（保证合并不破坏页寿命档纯度，不把 `UNKNOWN` 页往 `FAST` 页塞）；排序优先把源页填进占用率最高（剩余空槽最少）的同组目标页，减少剩余 partial 页数。
      - **G6_SITE_ONLY 模式**：忽略 `targetZone` 与 `pageLifeClass`（G6 没有寿命区纯度概念），在**全局同 `ownerPid`、同 `slotSize` 的非共享未钉住未满页**中归并；挑选目标页时先优先 `target.clusterSiteId === source.clusterSiteId`（尽量合进同站点页），再按占用率高、最小 `pfn` 平局裁决（G6 调用 `compact('ALL', ...)` 走全局分支）。
    - **两阶段“先规划、够空再搬”保证每次腾空必有净收益**：处理候选源页 `s` 时，先按排序规则收集所有合法目标页的可用空槽数并累加（累加到 `>= s.liveSlots` 即停），**只有当可用目标空槽总数 `>= s.liveSlots` 且本轮累计搬移槽数未超 `maxMovedSlotsPerPass` 预算时，才原子执行整个源页 `s` 的全部槽位搬移并一次性腾空归还该源页**；若可用空槽不足，直接跳过源页 `s` 去尝试下一个候选源页，绝不做“搬了一半目标页全满、已付 CPU 债务却没腾空任何一页”的亏本半成品搬移。
@@ -1019,6 +1036,14 @@ export interface AllocDecision {
 | `G4_OURS` | 1 | 1 | 1 | 1 | 1 | true：零预留共享 FreePool + 寿命标签区，`owner ∈ 0..K-1` |
 | 消融 `A1 / A2 / A3 / A4 / A5` | 除对应组为 0 外全为 1 | 同左（`A1` 对应组为 `online_profile=0`） | `A3` 为 0 其余为 1 | `A4` 为 0 其余为 1 | `A5` 为 0 其余为 1 | true（同 G4，共享寿命区与公共池） |
 
+**`poolMode` 与 `usesLifetimeZones` 固定配对表**（构造 `MemoryManager` 时经 `MemoryDeps.poolMode` 注入为构造期只读配置；桌面下拉切换策略时按本表与 `usesLifetimeZones` 一并重建注入，二者绝不矛盾）：
+
+| 策略组 | `usesLifetimeZones` | `MemoryDeps.poolMode` | 栈通道 `allocStackGroup` 行为 |
+| --- | --- | --- | --- |
+| `G1_FF` / `G2_BF` / `G6_SITE_ONLY` | `false` | `'GLOBAL'` | 从公共 `FreePool` 领 `owner=-2`，释放回 `FreePool` |
+| `G3_FQ` | `true` | `'G3_QUOTA'` | 从各区 `privateFreePfns` 借入 `infrastructureInUsePfns`，释放按 `infraOriginZone` 原路归还 `privateFreePfns` |
+| `G4_OURS` / `A1–A5` / `G5_ORACLE` | `true` | `'LIFETIME_ZONES'` | 从公共 `FreePool` 领、归入 `fallbackZoneId` 的 `ownedPfns`，释放回 `FreePool` |
+
 #### 各组精确选页规则（G1/G2/G6 专用伪代码 + 分区组 6.2/6.3）
 
 - **`G1_FF — First-Fit 首次适应`**（`usesLifetimeZones = false`）：
@@ -1037,10 +1062,10 @@ export interface AllocDecision {
   ```
 
   G6 **完全不调用寿命推断与寿命区打分**，`G6` 的 `pageLifeClass` 字段固定填 `'UNKNOWN'` 仅作占位、不用于任何选页或合并过滤。G6 的 6.4 合并腾空（`enable_compaction = 1`）忽略 `targetZone` 和 `pageLifeClass`，在全局同 `ownerPid`、同 `slotSize` 的非共享未钉住未满页之间按上文 6.4 G6 规则归并。G6 大对象与内核块规则同 G1（从全局 `FreePool` 领最小 `npages` 片，标 `owner = -2`）。
-- **`G3_FQ — 固定配额寿命三区（检验双栈式零预留价值）`**：寿命选区推断与 `G4` **完全一致**（共用 `LifecycleInferencer` 与选区打分），**上下文聚簇与合并腾空逻辑也与 G4 完全一致**，唯一差别是片池分配模式：4096 片在初始化时按固定配额预分给各区**私有片池**（K=3 时快/普通/慢固定 `1365 / 1366 / 1365` 片，K=2 时 `2048 / 2048`，K=5 按 `819 / 819 / 819 / 819 / 820` 切分，总和恒为 4096）。各区只能使用自己的私有片池（分配时先在本区 `ownedPfns` 内按 6.3 同区同寿命档兼容规则找未满页填槽；无可用未满页时从本区 `privateFreePfns` 领出一片格式化为新 Slab 页，该页随即进入 `ownedPfns`），**本区私有空闲片绝不借给别的区用**；本区私有片耗尽即返回失败（进入 6.4 **仅限本区私有页池内**整理与统一 OOM 重试规则，区配额外一片也不能借、也绝不借用公共池）。G3 的不变量自检走 4.2 专属 `I1-G3` 分支（豁免 I2 公共零私囤约束），不与 G4 的 `FreePool` 守恒断言混用。
+- **`G3_FQ — 固定配额寿命三区（检验双栈式零预留价值）`**：寿命选区推断与 `G4` **完全一致**（共用 `LifecycleInferencer` 与 `selectZone` 选区打分），**上下文聚簇与合并腾空逻辑也与 G4 完全一致**，唯一差别是业务片池分配模式：4096 片在初始化时按固定配额预分给各区**私有片池**（K=3 时快/普通/慢固定 `1365 / 1366 / 1365` 片，K=2 时 `2048 / 2048`，K=5 按 `819 / 819 / 819 / 819 / 820` 切分，总和恒为 4096）。**业务数据分配**只能使用本区 `privateFreePfns` 和本区 `ownedPfns` 未满兼容页（分配时先在本区 `ownedPfns` 内按 6.3 同区同寿命档兼容规则找未满页填槽；无可用未满页时从本区 `privateFreePfns` 领出一片格式化为新 Slab 页，该页随即进入 `ownedPfns`），**业务数据私有空闲片绝不跨区借给其它区业务使用**；唯一的跨区临时借用是内部基础设施栈通道按 I1-G3 规则原路借还原池（借出期间记在 `infrastructureInUsePfns` 单列展示，释放立即回到原来源区 `privateFreePfns`）。本区业务私有片耗尽即返回失败（进入 6.4 **仅限本区私有页池内**整理与统一 OOM 重试规则，业务不借用邻区空闲、也绝不借用公共池，`FreePool.size === 0`）。G3 的不变量自检走 4.2 专属 `I1-G3` 分支（豁免 I2 公共零私囤约束），不与 G4 的 `FreePool` 守恒断言混用。
 - **`G4_OURS — SimOS 主观寿命聚簇方案（默认推荐）`**：零预留共享 `FreePool` + 寿命标签区 + 5 开关全为 1，严格走 6.2 与 6.3。
 - **消融预设（基于 G4 每次只关 1 个开关，其余与 G4 完全一致）**：`A1_NO_PROFILE`（`enable_online_profile = 0`，含超龄权重全关）、`A2_NO_BEHAV`（`enable_behavior_trace = 0`）、`A3_NO_ANCHOR`（`enable_anchor_bind = 0`，关缺片 LRU）、`A4_NO_CLUSTER`（`enable_context_cluster = 0`）、`A5_NO_COMPACT`（`enable_compaction = 0`）。
-- **`G5_ORACLE`（展示名 `Oracle-Life` 先知意图寿命档参考，仅无头实验脚本可调，UI 下拉框不出现）**：世界层在场景生成阶段使用独立 `oracleRng` 为每次业务申请机会预抽 `plannedHoldTicks`，隐藏计划表以 `(logicalTaskOrdinal, allocSiteId, siteCallOrdinalInTask)` 为键。`plannedHoldTicks` 按 200/2000 tick 阈值转换为 `FAST/NORMAL/SLOW`，自然到期释放也复用同一计划持有时间，因此 Oracle 标签与计划持有时间绑定。该计划不消耗外部 `arrivalRng`，不进入普通策略接口；无头跑批器外层把意图寿命档传给独立文件 `oracle_policy.ts`（仅 `tools/run_experiments.ts` 允许 import），由它复用 G4 的 `selectZone` 与页选择逻辑、仅将寿命标签输入替换为预抽意图档。**诚实定位**：真实 `freeTick` 受未来调度、锁等待、I/O 完成、OOM 重试和策略自身干预影响，分配瞬间并不存在确定可读的“未来真实释放时刻”；且即便拿到完美意图寿命档，固定尺寸档、同进程纯度与选页启发也不保证数学全局最优。因此该组只作**“先知意图寿命标签参考”灰色虚线**对照，**绝不称为“理论上界”**。
+- **`G5_ORACLE`（展示名 `Oracle-Life` 先知意图寿命档参考，仅无头实验脚本可调，UI 下拉框不出现）**：所有业务申请的**计划持有时间纯函数**由世界层统一提供：`computePlannedHoldTicks(rootSeed, scenarioId, refTick, logicalTaskOrdinal, allocSiteId, siteCallOrdinalInTask): number`。该函数内部以 `(rootSeed, scenarioId, logicalTaskOrdinal, allocSiteId, siteCallOrdinalInTask)` 整数哈希（`Math.imul` 雪崩混合）为种子调用 `mulberry32`，在场景对该 `allocSiteId` 规定的**冻结持有区间**（S4 快 `50~90`/慢 `3500~4500`；S6 按 `refTick` 所属相位 `0~4999` 取 `2600~3600`、`5000~11999` 取 `60~110`、`>=12000` 取 `2600~3600`；S2 按站点对应慢 `2200~3800`/快 `60~140`；S5/H-S* 取场景生成器为对应负载类别配置的同一冻结区间）内做整数均匀抽样。**它是无状态纯函数**：不消耗 `arrivalRng`、`localRng` 或共享 `oracleRng` 的可变游标，因此在 G1/G2/G3/G4/A1–A5/G5 **所有策略组下结果完全相同**，且不受 OOM 重试次数或 CPU 调度时机影响。**各组共享与桥接链**：S4/S6 的 `BatchArrivalPlan` 在生成计划时直接调用本纯函数预填每个条目的 `plannedHoldTicks`；普通脚本 `MALLOC` 在首次进入宏（非 OOM 重试）时由解释器把 `siteCallOrdinalInTask` 与 `currentAllocRefTick` 记入 `ExecContext`；内核桥向 `MemoryDeps` 注入只读回调 `getCurrentAllocCallOrdinals()`，返回当前正在执行 `sys_alloc` 的 `{ logicalTaskOrdinal, siteCallOrdinalInTask, refTick }`（普通脚本读当前 `ExecContext`；世界层逻辑任务在同步 `sysAlloc` 调用栈期间返回该任务自身的固定三元组）。无头跑批器 `tools/run_experiments.ts`（唯一允许 import `oracle_policy.ts` 的文件）为 G5 构造实验用 `decideAllocation` 包装函数：内部用 `getCurrentAllocCallOrdinals()` 与 `req.allocSiteId` 调 `computePlannedHoldTicks` 算出计划持有时间，再按 `<=200 → FAST`、`200 < h < 2000 → NORMAL`、`>=2000 → SLOW` 转成 `LifeClass` 传给 `oracle_policy.ts` 的路由函数（复用 G4 的 `selectZone` 与页选择逻辑，仅替换寿命标签输入）；普通策略组的 `decideAllocation` 直接绑定 `PolicyEngine.decide`，不读取该回调。键值 `(logicalTaskOrdinal, allocSiteId, siteCallOrdinalInTask)` 与寿命值都**不进 `KernelAllocRequest`、不进普通策略接口**，`oracle_policy.ts` 依然只被 `tools/` 引用。**诚实定位**：真实 `freeTick` 受未来调度、锁等待、I/O 完成、OOM 重试和策略自身干预影响（S4/S6 自然释放以 `allocTick + plannedHoldTicks` 落地，OOM 重试会使实际释放比首次计划 tick 晚，但持有期精确等于 `plannedHoldTicks`；非计划场景持有期还受脚本后续调度影响），分配瞬间普通 OS 并不能读取未来释放时刻；且即便拿到完美意图寿命档，固定尺寸档、同进程纯度与选页启发也不保证数学全局最优。因此该组只作**“先知意图寿命标签参考”灰色虚线**对照，**绝不称为“理论上界”**。
 
 #### 全局混放模式（G1/G2/G6）的界面份额条与矩阵染色约定（防视觉误导）
 
@@ -1063,7 +1088,7 @@ export interface AllocDecision {
 │        | 虚拟CPU核[4] | 寿命区数K[3/2/5] | [复位加载] | 仿真时钟 tick: 4820                     │
 ├──────────────────────────────────────────────────────────────────────────────────────────┤
 │ 多核 CPU 运行条：[核0: KSE#12(KLT) PID3] [核1: kreclaimd整理] [核2: kflushd刷盘] [核3: 空闲]          │
-│ 全局指标条：公共池剩余片 1482/4096 (36%) | 准入率 98.4% | 已完成批次 312 | 半满页比 14% | OOM 8     │
+│ 全局指标条：公共池剩余片 1482/4096 (36%) | 准入率 98.4% | 正常释放块 312 | 半满页比 14% | OOM 8     │
 │ 异常告警角标：持锁异常退出次数 abnormalLockExitCount（为 0 时隐藏，>0 时红色闪烁提示）              │
 ├──────────────────────────────────────────────────────────────────────────────────────────┤
 │ ★ 双栈计数投影“动态份额伸缩条”（各区当前片数 n_z 的占比可视化，非物理地址边界）：           │
@@ -1090,7 +1115,7 @@ export interface AllocDecision {
   - 快区申请增多并从公共池领新片时，橙段向右伸展吃深灰段（你多我少）；
   - 某寿命区不再有任何存活对象时，该区名下 0 片，色段宽度缩成 **0（彻底消失）**；
   - 深灰段缩到 **0（`f = 0`）**时，三色段宽度**不再变宽（`n_z` 无法继续扩张）**——**但注意：此时三色格子内部的亮度（页内槽位占用率）仍可能继续上升、已容纳的存活对象字节数仍可继续增加**，因为已有页内的空槽还能继续分配！直到页内也没有合适空槽、且内核回收/合并腾空仍腾不出完整页片时，新申请才 OOM（经固定重试）。现场演示讲到这一点时反而能体现对模型的透彻理解。
-  - **G3 固定配额模式下的份额条特殊显示（`layoutMode = 'G3_QUOTA'`）**：G3 初始化已把 4096 片切进三个私有池，公共 `FreePool` 恒接近 0；份额条若只画“非空占用 + 公共 FreePool”会空出一大截或误导观众。因此 G3 下每个寿命区画两段紧邻色块：**纯色段 = 本区非空占用片数 `ownedCount`**，**同色半透明/细斜纹段 = 本区私有空闲片数 `privateFreeCount`**（矩阵中对应格 `flagBits` 含位标志 `8`），末尾再画真实的公共 `FreePool`（深灰，正常宽为 0）。各物理段宽度之和**恒为 4096**，既直观看到某区私有空闲片闲着也不借给邻区（H2 铁证），又严格满足物理片数守恒。
+  - **G3 固定配额模式下的份额条特殊显示（`layoutMode = 'G3_QUOTA'`）**：G3 初始化已把 4096 片切进三个私有池，公共 `FreePool` 恒为 0；份额条若只画“非空占用 + 公共 FreePool”会因基础设施借用段缺失而凑不满 100%。因此 G3 下每个寿命区 z 依次画三段紧邻色块：**纯色段 = 本区非空业务/内核缓冲占用片数 `ownedCount`**（`ZoneSummary.ownedCount`），**同色半透明细斜纹段 = 本区私有空闲片数 `privateFreeCount`**（`ZoneSummary.privateFreeCount`，矩阵格 `flagBits` 含位标志 `8`），**深色描边细斜纹短段 = 本区被基础设施栈借出的片数 `infrastructureInUseCount`**（`ZoneSummary.infrastructureInUseCount`，矩阵格 `flagBits` 含位标志 `16`），末尾再画公共 `FreePool`（深灰，宽恒为 0）。各物理段宽度严格满足 `ownedCount + privateFreeCount + infrastructureInUseCount + FreePool.size === 4096`，总宽恒为 100%（`4096` 片）；当栈借用全部归还后 `infrastructureInUseCount` 归零，私有空闲段回到初始配额宽。`infrastructureInUseCount > 0` 直观展示临时栈借用，业务分配从不跨区动用 `privateFreeCount`（业务 H2 对照成立）。
 
 - **页片染色矩阵的视觉反馈（动效与真实事件一一对应）**：
   - 从公共池领新片：深灰格闪烁变成该区标签色；
@@ -1099,7 +1124,7 @@ export interface AllocDecision {
   - 半满页合并腾空：把非共享半满页里的存活槽块用流光“吸”到同进程同寿命区的其它页片里（全局混放模式下吸到同进程其它未满页），腾空的页接连变回深灰，深灰公共段随之回涨（同时顶部发起调用的 KSE 显示“内核整理中（内核债务）”提示，对应 `kernelDebtTicks`）；
   - 所有动画只消费事件队列与渲染快照，1x 与 5x 倍速结果指纹 100% 相同。
 
-- **“预跑快进到指定 tick”控制（为 S6 长滞后相位翻转现场演示准备）**：输入目标 `targetTick` 后，暂停画面刷新，纯循环调用同一个内核 `step` 函数推进到 `targetTick` 后自动恢复实时渲染；因引擎完全确定且无外部随机源，预跑结果与从 0 正常播放完全一致（有指纹一致性保证）。典型用法：S6 直接预跑至 `t=4950`（第一次相位切换前夕）或 `t=7350`（预期翻转前夕），把宝贵的现场时间用在观察翻转曲线本身。
+- **“预跑快进到指定 tick”控制（为 S6 长滞后相位翻转现场演示准备）**：输入目标 `targetTick` 后，暂停画面刷新，纯循环调用同一个内核 `step` 函数推进到 `targetTick` 后自动恢复实时渲染；因引擎完全确定且无外部随机源，预跑结果与从 0 正常播放完全一致（有指纹一致性保证）。典型用法：S6 可预跑至 `t=4950`（第一次相位切换时刻 `t_switch=5000` 前夕，用于讲“旧慢块尚未排空”的机理）；若目标是**预跑后现场立刻看到翻转**，Phase I 慢块持有 `2600~3600` tick 决定其自然释放主体落在约 `7600~8600` 区间，因此**不在 `7350` 这种早于排空主体的固定点赌直播**——首轮 D5 跑批测得实测第一次翻转稳定点 `t_stable` 后，把 S6 现场预跑目标写进演示配置 JSON 为 **`max(5000, t_stable - 150)`**（首轮未出前默认填 `7900` 并保留预跑曲线图/90 秒预录视频双保底）。
 
 #### 视图二：进程/线程形态与映射实验室（全形态演示核心页）
 
@@ -1157,7 +1182,7 @@ export interface LoadedInstr {
 ```
 
 - **微指令解释器所有权与窄接口**：`interpreter.ts` 只通过窄接口 `ExecHost`（提供 `syscall(ctx, call)` 等纯方法）驱动执行，不 import 策略内部文件。
-- **静态装载与 `siteTag` 自动派生（不在 `MicroInstr` 上手填字段）**：装载函数脚本时先遍历未展开的原始指令，为每条指令生成固定 `siteTag`，再递归展开 `LOOP` 为 `LoadedInstr[]`。每个展开副本保留原始 `siteTag`，`pc` 只定位执行副本。执行 `sys_alloc` 时统一生成 `allocSiteId = currentFunc + '@' + currentLoadedInstr.siteTag`。场景站点使用 `SITE_S2_SLOW`、`SITE_S2_FAST`、`SITE_S4_FAST`、`SITE_S4_SLOW`、`SITE_S6_BIZ` 导出常量，禁止在单测和指标查询中重新手写站点字符串。
+- **静态装载与 `siteTag` 自动派生（不在 `MicroInstr` 上手填字段）**：装载函数脚本时先遍历未展开的原始指令，在函数内按原始静态下标 `k` 生成固定 `siteTag = 'N' + k`，再递归展开 `LOOP` 为 `LoadedInstr[]`（展开只复制 `{ instr, siteTag }`）。每个展开副本保留原始 `siteTag`，`pc` 只定位执行副本。执行 `sys_alloc` 时统一生成 `allocSiteId = buildAllocSiteId(currentFunc, currentLoadedInstr.siteTag)`（`` `${currentFunc}@${siteTag}` ``）。场景统一使用 `templates.ts` 按 5.2.1 规则计算导出的 `SITE_S2_SLOW`、`SITE_S2_FAST`、`SITE_S4_FAST`、`SITE_S4_SLOW`、`SITE_S6_BIZ` 常量（或 `getTemplateSites()`），禁止在单测和指标查询中手写站点字符串。
 - **变量表、`CALL/RETURN` 与 OOM 状态恢复规则**：
   - 变量表 `localVars` 为同一 `ExecContext`（单个执行流）内各调用帧共享的句柄表；模板编写约定：**不同函数的临时句柄变量名带本函数前缀**（如 `fast_buf`、`slow_buf`），不复用同名局部句柄变量，因此嵌套 `CALL` 不会覆盖外层仍在使用的句柄。
   - `CALL func` 压入 `ctx.callFrames.push({ func: ctx.currentFunc, returnPc: ctx.pc + 1 })`，切换 `currentFunc = func`、`pc = 0`；`RETURN` 弹出栈顶帧并恢复 `currentFunc = frame.func`、`pc = frame.returnPc`（若栈已空按 `EXIT` 结束本执行流处理）。`pc` 下标始终相对当前 `currentFunc` 的扁平静态数组。
@@ -1168,7 +1193,7 @@ export interface LoadedInstr {
 
 - 唯一随机源为 `mulberry32(seed)`（32 位 `Math.imul` 整数运算，`src/core/prng.ts`），代码全库禁止 `Math.random()`、`Date.now()`、`performance.now()` 进入内核（脚本剥注释后自动检查）。
 - 外部任务到达计划 `SpawnPlanItem[]` 由场景生成器用独立 `arrivalRng` 预生成成纯数据数组，对比运行的两个 `Kernel` 实例加载同一数组。
-- 每个执行流内部随机性只用自己的 `localRng`（状态 `rngState` 存于 `ExecContext`，初值由 `(rootSeed, arrivalSeq)`（外部到达计划预生成项序号）整数哈希派生，不使用动态分配的 `kseId`/`utid`），保证尺寸序列和内部脚本随机选择在各策略间同源；而 OOM 重试不消耗随机数。不同策略因分配准入成败不同而改变后续释放时刻与完成数属于策略的真实因果影响，不做篡改。
+- 每个执行流内部随机性只用自己的 `localRng`（状态 `rngState` 存于 `ExecContext`，初值由 `mixLogicalSeed(rootSeed, arrivalSeq, spawnOrdinalWithinTask)` 整数哈希派生（公式与无碰撞 `logicalTaskOrdinal` 编码见 3.3；外部主执行流 `spawnOrdinalWithinTask=0`），不使用动态分配的 `kseId`/`utid`），保证尺寸序列和内部脚本随机选择在各策略间同源；而 OOM 重试不消耗随机数。不同策略因分配准入成败不同而改变后续释放时刻与完成数属于策略的真实因果影响，不做篡改。
 
 ### 7.4 预设仿真场景（S1~S6）与留出验证场景（H-S1、H-S2，纯实验负载预设）
 
@@ -1179,15 +1204,60 @@ export interface LoadedInstr {
 | **S1：全形态综合混合场景**（默认启动场景，以协同展示为主） | 混合：22% `DAEMON` 常驻服务（KLT 线程池）、18% `IO_HEAVY` 磁盘重 I/O 型（KLT/ULT/Fiber 混合）、15% `NET_SESSION` 网络会话长等型、15% `CPU_HEAVY` 计算型（含 4KB~64KB 独占整片大对象）、12% `INTERACTIVE` 交互型、12% `BATCH` 批处理、6% `REALTIME` 实时任务；常驻内核线程 `kflushd` 与 `kreclaimd`（各自带 4 片内核栈，KLT 另带 2 片用户栈） | 全形态协同运转、两级调度与切换成本、实时违约率、寿命份额伸缩（碎片指标组间差距受大对象独占片稀释属正常现象，汇报碎片胜负不用 S1 硬讲） |
 | **S2：同尺寸寿命交错场景（寿命线核心实验）** | **进程/线程拓扑写死（化解 `ownerPid` 纯度隔离）**：场景启动时创建 **2 个全程不退出的长驻宿主进程 `pid = 101` 与 `pid = 102`**。每 **10 tick** 到达 1 批共 4 个任务线程：1 个慢任务 A 线程 + 3 个快任务 B 线程（严格 1:3）；**整批 1A+3B 作为一个原子批次按 `batchIndex % 2` 统一注入同一个宿主进程（同一 `ownerPid`）**（批次 0→101、批次 1→102……绝不把同批 A、B 拆到不同进程），**只用 `SPAWN_KLT` 在宿主内建 KLT 任务线程（禁用 `SPAWN_ULT`，避免 M:1 连带阻塞扭曲任务持有时长）**；持有期统一用固定 `SLEEP(holdTicks)` 定时器等待实现（唤醒时刻只由全局时钟决定，不受 CPU 抢占影响，且 KLT 阻塞不连带兄弟线程），线程跑完 `FREE` 自身块后执行 `EXIT` 退出该 KSE（宿主进程继续存活）。A 与 B 有不同 `allocSiteId`（A 在 `slow_session_work` 的 `SITE_S2_SLOW`，B 在 `fast_parse_loop` 的 `SITE_S2_FAST`）；**尺寸分布 100% 相同**：均从 `{512B, 1024B, 2048B}` 等概率各抽 1/3（全 ≤2KB 走多槽页），每线程申请 2~3 块；仅持有时间不同：A 持有 `2200~3800` tick 释放，B 持有 `60~140` tick 释放。相同种子下各组进程/线程创建序列完全一致 | **检验寿命聚簇对半满滞留的抑制**：因为 A、B 同 `ownerPid`，G1/G2（以及 G6 跨站点混填兜底）确实会把快慢块混进同一私有 Slab 页，快块死后慢块拖着整片退不掉（单测 `test_s2_g1_page_actually_mixes_lifetimes` 断言混住真实发生）；G6 能把不同站点分开到站点页；G4 按寿命区+`pageLifeClass` 分开快慢寿命块并加速整片周转 |
 | **S3：多线程全形态与跨线程共享场景** | 4 虚拟核并行：① 2 个固定流水线进程（`pid=301` 内 4 个 KLT 生产者 + 4 个 KLT 消费者，另含跨进程全局命名队列 `pipe_global` 向 `pid=302` 移交共享块以演示全局共享页表解析），队列元素为 `isShared=true` 句柄缓冲（256B~1KB，所有权移交由消费者释放，走共享 Slab 页与全局 `kernelSharedPageTable`）；② 8 个 ULT（M:1，用户栈各 2 片）；③ 16 个 UCB 静态映射 4 个 LWP（M:N）；④ 32 个 Fiber 非阻塞包处理（不占独立物理栈块）；⑤ `kflushd` 后台刷盘；锁/信号量使用 `${pid}:${name}` 进程内作用域，全程 mutex 与 sem PV | 全形态模型差异、跨线程/跨进程句柄移交与共享块释放安全（共享页不搬移 + 全局共享页表无跨进程 VPN 冲突）、协程小块周转 |
-| **S4：未知新负载冷启动寿命学习与“从混住到分流”场景** | 0~600 tick 常规背景（1 个普通常驻服务在跑）；tick=600 注入**一个全新宿主进程 `P_new`（`pid=601`，画像库无任何记录）**，其内部由**两个独立的 KLT 线程并发循环执行两条不同调用点的代码路径**（禁用 ULT 以免载体连带阻塞互相拖慢）：快调用点 `ctx_fast`（`allocSiteId = `SITE_S4_FAST`，尺寸均 `{512B, 1024B}` 各半，持有 `50~90` tick，每轮并发申请 **k = 4** 块成批释放）与慢调用点 `ctx_slow`（`allocSiteId = `SITE_S4_SLOW`，同尺寸档，持有 `3500~4500` tick，每轮申请 2 块）。到达速率固定：每 20 tick 快路径发起 1 轮（4 块）、慢路径发起 1 轮（2 块）。两者 `BehaviorTag` 均为中性（不监听 socket、名字普通，先验接近 `BT_UNKNOWN`） | **展示“真混住 → 学成后物理分流”的可测量收益**：初期快、慢调用点同为 `UNKNOWN` 进普通区，6.3 规则下 `UNKNOWN` 关闭站点聚簇第一键、硬过滤只进 `pageLifeClass='UNKNOWN'` 中性页——两者**确实同页混住**（单测断言初期存在同时含两站点块的中性页）。学成后 `ctx_fast` 判 `FAST` 进快区 `FAST` 页，`ctx_slow` 靠闭环+退避超龄证据判 `SLOW` 进慢区 `SLOW` 页（新申请进对应寿命区同寿命页；**旧中性页里的块不跨区搬槽**，靠快块短命先释放、慢块到期释放后整片腾空归还 FreePool）——`meanStrandedBytes`、`retainedPagePermille`、`strandedByteTicksPerFreedBlock` 与 `slabPagesRecycled` 相比 **A1（关闭全部在线学习证据的不学习对照）**出现可测量改善（与 `A4` 对比则说明 `A4` 仍正常学习寿命档、只关闭同站点细聚簇第一键，衡量的是细聚簇增量而非“学与不学”），而非只换颜色 |
+| **S4：未知新负载冷启动寿命学习与“从混住到分流”场景** | 0~600 tick 常规背景（1 个普通常驻服务在跑）；tick=600 由场景初始化注入**一个全新宿主进程 `P_new`（`pid=601`，画像库无任何业务历史记录）**，内部建立**两个固定代表通道 KLT（`worldDriven=true`，不再靠自由 `SLEEP` 循环决定到达）**：快通道对应调用点函数 `ctx_fast`（`allocSiteId = SITE_S4_FAST`，尺寸均 `{512B, 1024B}` 各半，计划持有 `50~90` tick，每轮 **4** 块）与慢通道对应函数 `ctx_slow`（`allocSiteId = SITE_S4_SLOW`，同尺寸档，计划持有 `3500~4500` tick，每轮 **2** 块）。两通道代表 KSE 各有正常 KLT 栈开销但由世界层计划事件桥驱动（调度器跳过其常规 `stepContext`），`handleHolders` 使用其合法执行流标签 `${pid}:${kseId}`。到达速率由世界层 `BatchArrivalPlan` **精确固定**：从 `t = 600` 起**每 20 tick（`emitTick = 600 + 20k`，`k = 0..969`）**准时发起 1 个快批次（4 块）与 1 个慢批次（2 块）。两者 `BehaviorTag` 均为中性（不监听 socket、名字普通，先验接近 `BT_UNKNOWN`） | **展示“真混住 → 学成后物理分流”的可测量收益**：初期快、慢调用点同为 `UNKNOWN` 进普通区，6.3 规则下 `UNKNOWN` 关闭站点聚簇第一键、硬过滤只进 `pageLifeClass='UNKNOWN'` 中性页——两者**确实同页混住**（单测断言初期存在同时含两站点块的中性页）。学成后 `ctx_fast` 判 `FAST` 进快区 `FAST` 页，`ctx_slow` 靠闭环+退避超龄证据判 `SLOW` 进慢区 `SLOW` 页（新申请进对应寿命区同寿命页；**旧中性页里的块不跨区搬槽**，靠快块短命先释放、慢块到期释放后整片腾空按 `poolMode` 归还）——`meanStrandedBytes`、`retainedPagePermille`、`strandedByteTicksPerFreedBlock` 与 `slabPagesRecycled` 相比 **A1（关闭全部在线学习证据的不学习对照）**出现可测量改善（与 `A4` 对比则说明 `A4` 仍正常学习寿命档、只关闭同站点细聚簇第一键，衡量的是细聚簇增量而非“学与不学”），而非只换颜色 |
 | **S5：流量洪峰、DMA 钉页与公共池保卫战场景（容量线核心实验）** | 固定为 4 个长驻服务进程（`pid=401..404`，`0~3000` tick 平稳运行）；`3000~5500` tick 快寿命小槽位请求速率突增 **3 倍**（偏斜：85% 偏快小对象、15% 偏慢小对象；各组使用完全相同的进程/PID 与线程创建拓扑 fixture）；同时磁盘 I/O 延迟上调 50%，其中 **30% 磁盘读请求开启 `pinUserBuf=true`（用户接收缓冲块在 DMA 期间 `dmaPinCount` 自增、页 `pinnedSlotCount` 同步自增，IRQ1 完成计数器减回，页计数 >0 期间该页不能被选作 defrag 源或目标）**；`tick=5500` 恢复常态 | **检验零预留共享池对比固定配额**：`G3` 固定私有片配额（偏斜快区配额耗尽时即便慢区私有池大片空闲也不能借）出现准入率骤降与最终 `oomRejectCount` 上升；`G4` 零预留共享池 + 缺片按需 LRU + 半满页合并腾空，在准入率、释放块吞吐 `blocksFreedCount`、任务完成数与最终 OOM 上接受检验 |
-| **S6：同代码路径寿命相位切换场景（检验在线学习与遗忘不可替代性）** | 单个长驻服务进程（`pid=701`）全程只从**同一个静态 `allocSiteId` `SITE_S6_BIZ`**（固定尺寸档 `1024B`）申请小块；**三个相位到达强度严格恒定不变**：Phase I `0~5000`、Phase II `5000~12000`、Phase III `12000~20000` 全程统一 **每 20 tick 到达 1 个业务批次、每批固定申请 4 个 1024B 块**（到达率恒为 `0.2` 块/tick），**唯一改变的参数是持有寿命**：Phase I 持有 `2600~3600` tick（慢）→ Phase II 持有 `60~110` tick（快）→ Phase III 持有 `2600~3600` tick（慢） | **检验在线学习与 32 滑窗遗忘**：同一 `allocSiteId` 静态代码聚簇（G6）无法区分新旧相位；A1（`online_profile=0` 含超龄全关，且 S6 三相位到达率与 syscall 构成严格恒定使 `behaviorTag` 实测不变）只依赖固定行为先验，不随寿命相位翻转；G4 在旧相位在途慢块主体排空后实现 `SLOW→FAST→SLOW` 两轮翻转（**如实记录自然排空滞后指标（`phaseFlipLag1/2/MeanTicks`），预期滞后为数千 tick 量级而非瞬时翻转**，具体数值以实测曲线为准），并靠 `pageLifeClass` 过滤避免把新相位块塞回旧相位残留半满页 |
+| **S6：同代码路径寿命相位切换场景（检验在线学习与遗忘不可替代性）** | 场景启动时创建长驻服务进程（`pid=701`），其内建 1 个固定代表通道 KLT（`worldDriven=true`）承载固定通道 `ExecContext`，全程只从**同一个静态 `allocSiteId` `SITE_S6_BIZ`**（对应函数 `biz_buf`，固定尺寸 `1024B`）申请小块；由世界层 `BatchArrivalPlan` **精确按 `emitTick = 20k`（`k = 0..999`，即 `0, 20, ..., 19980`）每 20 tick 投递 1 个业务批次、每批固定 4 个 `1024B` 块**（总 4000 块，全程平均到达率恒为 `4000/20000 = 0.2` 块/tick），**唯一改变的参数是计划持有寿命**：`refTick < 5000`（Phase I）持有 `2600~3600` tick（慢）→ `5000 <= refTick < 12000`（Phase II）持有 `60~110` tick（快）→ `refTick >= 12000`（Phase III）持有 `2600~3600` tick（慢）；通道代表 KSE 不发起其它业务 syscall、不监听 socket，到达构成三相位一致 | **检验在线学习与 32 滑窗遗忘**：同一 `allocSiteId` 静态代码聚簇（G6）无法区分新旧相位；A1（`online_profile=0` 含超龄全关，且 S6 三相位计划到达率与 syscall 构成严格恒定使 `behaviorTag` 实测不变）只依赖固定行为先验，不随寿命相位翻转；G4 在旧相位在途慢块主体排空后实现 `SLOW→FAST→SLOW` 两轮翻转（**如实记录自然排空滞后指标（`phaseFlipLag1/2/MeanTicks`），预期滞后为数千 tick 量级而非瞬时翻转**，具体数值以实测曲线为准），并靠 `pageLifeClass` 过滤避免把新相位块塞回旧相位残留半满页 |
 | **H-S1：留出验证场景一（非均匀尺寸 + 时变混合寿命分布）** | 尺寸分布非均匀：`{64B:30%, 128B:25%, 256B:20%, 512B:15%, 1024B:10%}`；寿命持有区间改为连续均匀抽样：短寿过渡带 `[80, 320]`（跨 200 边界，含部分真值 NORMAL 样本，用于考察边界过渡鲁棒性）、普通 `[600, 1600]`、长寿 `[2400, 4200]`，初始权重 `(45%, 30%, 25%)`，每 4000 tick 按固定确定性整数表偏移 `(+10%/-5%/-5%) → (-5%/+10%/-5%) → (-5%/-5%/+10%)` 循环；来源混合 **6 个不同 `allocSiteId`**，同样放在 **2 个固定长驻宿主进程（每批/每窗口按固定规则整组投放到同一宿主 pid）** 内运行（固定 PID 拓扑，防 `ownerPid` 隔离意外抹平跨寿命混页） | 检验 H1~H3 在未调过参的非均匀尺寸分布与漂移寿命分布上是否依然成立（报告如实呈现，赢了或局部没赢都如实分析） |
 | **H-S2：留出验证场景二（高共享比例 + 非典型寿命区间 + 混合 I/O）** | 申请对象中 **25% `isShared=true`**（共享队列所有权移交模式，`mappingScope='KERNEL_SHARED'` 走全局共享页表）；寿命持有区间故意跨在分档边界两侧构造跨档混合样本（考察跨阈值混合分布下的稳健性，而非把同一真值类判错）：偏快侧 `[110, 270]`（≤200 部分真值属 FAST、>200 部分真值属 NORMAL）与偏慢侧 `[1500, 2600]`（跨 2000 阈值两侧）；同时叠加 50% 磁盘 I/O 与 50% 网络长等混合负载，到达强度呈周期脉冲（每 2500 tick 一次强度翻倍持续 500 tick） | 检验模型在非典型寿命区间、高句柄移交释放比例与全局共享映射下的稳健性与边界 |
 
 ---
 
-> **S4/S6 到达率实现约束**：S4 与 S6 的工作线程不得使用覆盖整个持有期的 `SLEEP(holdTicks)`。每 20 tick 的工作循环只负责提交本批申请，并把每个块登记到世界层自然到期表。到期表在 `plannedFreeTick` 触发时，以原合法持有者身份执行一次 `TIMER_FREE`，同步清理执行流中的句柄变量并发送正常 `FREE` 事件。这样快慢持有期只改变在途数量，不改变每 20 tick 的申请到达率，也不改变批次样本的静态站点键。
+> **S4/S6 到达率实现约束（禁止用 `SLEEP 20` 循环凑周期）**：每条 `MALLOC` 指令执行、CPU 抢占/调度延迟、`kernelDebtTicks` 与 OOM 20 tick 重试都会使 KLT 脚本循环的实际周期间隔变成 `20 + 本批执行开销 + 调度延误`（≥23~25 tick 起），无法实现精确每 20 tick 到达。因此 S4、S6 统一由下面的世界层 `BatchArrivalPlan` 产生逻辑申请批次，工作通道代表 KSE 只提供固定 `ownerPid`、合法持有者标签与共享变量表，不自行跑申请循环。
+
+### 7.4.1 世界层固定批次到达计划 `BatchArrivalPlan` 与自然释放规范（S4/S6 专用，跨策略完全同源）
+
+1. **预生成纯数据计划**：场景生成器在 `t=0` 前一次性生成 `batchArrivalPlan: PlannedBatch[]`（纯数据数组，所有策略组与种子内各实例加载完全相同的数组）：
+   ```ts
+   interface PlannedBatchItem {
+     itemKey: string;              // 唯一键 `${emitTick}:${channelTag}:${indexInBatch}`
+     logicalTaskOrdinal: number;   // 计划器预分配全局唯一整数（从 10_000_000 起递增，避开脚本派生序号段或仍互不冲突因 allocSiteId 组合）
+     siteCallOrdinalInTask: number;// 该逻辑通道内本 allocSiteId 的第几次逻辑 MALLOC（0,1,2... 计划预编号）
+     varName: string;              // 通道变量槽名：S4 快批 'b0'..'b3'、慢批 's0'..'s1'；S6 'b0'..'b3'
+     sizeBytes: number;            // 预抽尺寸（S4 独立 planSizeRng 抽 {512,1024}；S6 固定 1024），所有组一致
+     plannedHoldTicks: number;     // 由纯函数 computePlannedHoldTicks(..., refTick=emitTick, ...) 预计算，所有组一致
+   }
+   interface PlannedBatch {
+     emitTick: number;             // S4: 600+20k (k=0..969)；S6: 20k (k=0..999)
+     pid: number;                  // S4: 601；S6: 701
+     allocSiteId: string;          // 直接用导出常量 SITE_S4_FAST / SITE_S4_SLOW / SITE_S6_BIZ（无嵌套反引号）
+     items: PlannedBatchItem[];    // S4 快批 4 项、慢批 2 项；S6 每批 4 项
+   }
+   ```
+   计划生成只消耗独立的 `planSizeRng` 与无状态 `computePlannedHoldTicks`，绝不消耗外部 `arrivalRng` 或任何 `localRng`。
+2. **固定逻辑执行通道（代表 KSE 存在但不被自由调度执行脚本）**：S4 在 `pid=601` 内建 2 个 `worldDriven=true` 的代表 KLT（各占正常 4 片内核栈 + 2 片用户栈，保证栈拓扑固定），S6 在 `pid=701` 内建 1 个 `worldDriven=true` 代表 KLT；每个通道持有一个长期复用的 `ExecContext`（`ctx.pc=0`、`ctx.pendingOp=null`）。调度器见到 `kse.worldDriven === true` 时**跳过对它的常规 `stepContext` 调用**；它的 `execContext` 只由世界层计划事件桥使用（提供 `ctx.localVars` 变量表和合法持有者标签 `holderTag = ${pid}:${kseId}`）。**因为 `ctx.pendingOp` 只有 1 个槽位，世界层逻辑任务的 OOM 重试状态绝不写进共享 `ctx.pendingOp`**，而是保存在每个逻辑任务对象自己身上，因此同批 4 个逻辑申请即使同时 OOM 也不会互相覆盖重试参数。
+3. **精确 tick 投递与独立重试队列（世界层宏任务，不进 KLT `SLEEP`）**：内核在 3.4 第 1 阶段按固定子顺序处理：
+   - ② **计划批次投递**：对每个 `batch.emitTick === tick` 的批次，按 `items` 数组顺序为每个 `item` 创建独立逻辑任务对象 `WorldAllocTask { item, retriesLeft: 3, nextAttemptTick: tick, firstAttemptDone: false }` 并推入 `worldAllocPending` 列表；**每个逻辑 MALLOC 宏计数器（`admissionRatePermille` 分母）在此处 +1（只计一次，重试不重复加分母）**。随后立即对本轮新投递的任务按顺序发起首次尝试（首次尝试全局 tick 严格等于 `emitTick`，不受 CPU 核数、调度算法、其它 KSE 债务影响）。
+   - ③ **到期重试处理**：对 `worldAllocPending` 中 `nextAttemptTick === tick` 且 `firstAttemptDone === true` 的存量任务按列表顺序重试（与本轮新投递分开批次遍历，防止遍历中追加导致顺序漂移）。
+   - 单次尝试调用内部桥 `execWorldLogicalAlloc(pid, channelKseId, item, tick)`：内部构造 `KernelAllocRequest`（`pid`、`kseId=channelKseId`、`creatorUtid=null`、`sizeBytes=item.sizeBytes`、`isShared=false`、`isKernelOwned=false`、`isKernelStack=false`、`channel='BUSINESS'`、`allocSiteId=批次固定 allocSiteId`、`anchor=null`、`tick`）调 `memory.sysAlloc(req)`（`sys_alloc` 底层单次失败已自动累加 `initialStarveCount` 系列，此处不重复加）。
+     - **若 `ok === true`**：把 `blockId` 写入 `channelCtx.localVars.set(item.varName, blockId)`（`BlockRecord.handleHolders` 由创建流程写为 `{${pid}:${channelKseId}}`）；以**实际成功分配时刻 `allocTick = tick`** 为起点登记自然释放定时项，到期 tick 为 **`plannedFreeTick = allocTick + item.plannedHoldTicks`**（中途 OOM 重试过则以真正成功那次 `allocTick` 起算，实际持有期精确等于 `plannedHoldTicks`）；任务从 `worldAllocPending` 移除，不再重试。同时若 `siteCallOrdinalInTask` 供 Oracle 使用：在调用 `sysAlloc` 前后设置临时桥上下文 `{ logicalTaskOrdinal: item.logicalTaskOrdinal, siteCallOrdinalInTask: item.siteCallOrdinalInTask, refTick: batch.emitTick }`（JS 单线程同步调用结束后立即清空），供 `MemoryDeps.getCurrentAllocCallOrdinals()` 读取。
+     - **若 `ok === false`**：若 `retriesLeft > 0`，令 `retriesLeft -= 1`、标 `firstAttemptDone = true`、设 `nextAttemptTick = tick + 20` 保留在重试列表；若 `retriesLeft === 0`（首次 + 3 次重试共 4 次全败），累加 `oomRejectCount += 1`（及 `oomRejectSmall`/`oomRejectBig`）并把任务从列表移除（对应 `admissionRatePermille` 分子不加分）。该任务无论最终成败，**都绝不推迟或取消后续 `emitTick` 的计划批次投递**。
+4. **自然到期定时器存储与安全释放流程**：定时表用桶结构 `naturalFreeByTick: Map<number, NaturalFreeEntry[]>`（每桶内按入队单调序号 `seq` 升序处理，O(到期项数) 取出）：
+   ```ts
+   interface NaturalFreeEntry {
+     blockId: number;
+     holderTag: string;            // `${pid}:${channelKseId}`
+     ctx: ExecContext;             // 对应通道代表 KSE 的 execContext（读写其 localVars）
+     varName: string;
+     seq: number;                  // 全局单调入队序号，保证同 tick 处理顺序确定
+   }
+   ```
+   在 tick 第 1 阶段子顺序 **①（最先处理，先于本 tick 新批次到达）**取出 `naturalFreeByTick.get(tick)` 并从 Map 删除该键，按 `seq` 升序对每项执行：
+   - 查 `b = getBlock(entry.blockId)`。若 `b && !b.freed && b.handleHolders.has(entry.holderTag)`（仍是本通道合法持有的未释放块）：调用 `IMemoryManager.releaseNaturalByTimer(entry.blockId, entry.holderTag, tick)`（内部以 `reason='TIMER_FREE'` 复用 `freeBlockInternal`，成功返回 `true` 并自动 `blocksFreedCount++`、发一次 `reason='TIMER_FREE'` 的 `FREE` 事件进入滑窗学习；**不经过用户 `sysFree` 权限入口，绝不累加 `invalidFreeCount`**）。若返回 `false`（唯一剩余原因是极端情况下块被外部并发 DMA 临时钉住 `dmaPinCount > 0`）：本项**不改标签、不清变量、不置 `pendingExitReclaim`**，把原 `entry` 赋一个新的全局单调递增 `seq` 并重新插入 `tick + 20` 桶（同桶内严格按 `seq` 升序处理，顺序完全确定）。
+   - 若块已不存在 / 已 `freed` / 已被 `PUSH_Q` 或句柄移交改为他人持有（`!b.handleHolders.has(entry.holderTag)`）：**不调用任何释放函数、不增加 `invalidFreeCount`**，仅注销本定时项。
+   - **变量槽安全清理（独立于释放动作最后执行）**：仅当 `entry.ctx.localVars.get(entry.varName) === entry.blockId` 时执行 `entry.ctx.localVars.set(entry.varName, 0)`；若该变量槽已被后续新块句柄覆盖（值不等于本 `blockId`），**绝不清零**（从而绝不误删第 2 轮刚写进 `'b0'` 的新块句柄）。对于刚重新排入 `tick+20` 的钉住未释放项，跳过本次清变量。
+5. **跨策略一致性与诚实口径**：G1/G2/G3/G6/G4/A1–A5 与 G5 使用**同一份 `batchArrivalPlan`、同一份 `computePlannedHoldTicks` 计划寿命序列与同一套自然释放到期规则**；策略之间只有物理选区/回收干预不同导致的 OOM 重试与成功分配时刻 `allocTick` 差异。G5 的 `oracleLookup` 对同一 `(logicalTaskOrdinal, allocSiteId, siteCallOrdinalInTask)` 读到的 `plannedHoldTicks` 与自然到期表使用的值**严格相等**（若 OOM 延迟了 `allocTick`，G5 标签仍是 `plannedHoldTicks` 对应的意图档，与实际持有期一致）。`test_s4_s6_fixed_arrival_rate` 断言的是**逻辑申请批次的首次发起 tick 严格等于计划 `emitTick`、相邻批次间隔严格 20 tick、每个 `emitTick` 批次数严格为计划值**（不要求 OOM 后的最终成功分配 tick 相等，重试时刻不同属策略干预真实效应，如实说明）。S4/S6 的通道代表 KSE 除计划 MALLOC 与到期 TIMER_FREE 外不执行随机分支指令，`behaviorTag` 只随真实 syscall/阻塞统计变化（S6 中 `test_a1_disables_all_online_evidence` 继续断言实测 `behaviorTag` 三相位恒定）。
+
+---
 
 ## 8. 实验矩阵、统计指标与可复现性验证
 
@@ -1210,7 +1280,7 @@ export interface LoadedInstr {
 | --- | --- | --- | --- | --- |
 | `G1_FF` | First-Fit 首次适应 | 统一公共片/槽池（占用标 `owner=-2`），同样 6 档槽尺寸，按最低 PFN 首次可用（`compaction=0`、`anchor_bind=1`） | 无寿命、无站点聚簇 | 传统首次形式逻辑基线 |
 | `G2_BF` | Best-Fit 最佳适应 | 统一公共片/槽池（占用标 `owner=-2`），同样 6 档槽尺寸，优先填最满未满页（最小剩余槽，平分最小 PFN）（`compaction=0`、`anchor_bind=1`） | 无寿命、无站点聚簇 | 传统强装填基线（即使爱填满页，同尺寸下仍混寿命） |
-| `G3_FQ` | **固定配额寿命三区** | **每区固定私有片配额（K=3 为 1365/1366/1365），私有空闲片绝不跨区流动，区私有片耗尽即 OOM** | **寿命推断、选区、上下文聚簇与合并腾空全部与 G4 完全一致（唯一差别是固定私有池 vs 零预留公共池）** | **单因子检验零预留共享片池的价值（对应 H2）** |
+| `G3_FQ` | **固定配额寿命三区** | **每区固定业务私有片配额（K=3 为 1365/1366/1365），业务私有空闲片不跨区用于业务分配（仅基础设施栈临时借用、按原池归还），业务私有片耗尽即 OOM** | **寿命推断、选区、上下文聚簇与合并腾空全部与 G4 完全一致（唯一差别是固定私有池 vs 零预留公共池）** | **单因子检验零预留共享片池的价值（对应 H2）** |
 | `G6_SITE_ONLY` | 纯代码站点聚簇（无寿命分区） | 零预留共享一个公共 FreePool，占用标 `owner=-2`（无寿命区边界） | 走 6.5 独立三步伪代码：`allocSiteId` 聚簇优先、无同站页时全局跨寿命混填；开启全局兼容页合并腾空 | 隔离“静态按代码行分堆”与“寿命推断分区”的各自贡献（对应 H3①） |
 | `G4_OURS` | **本方案（零预留共享片池 + 寿命标签区 + 5 开关全开）** | 零预留统一公共 FreePool，用多少领多少、整片腾空立即还池 | Monitor 行为观测 + 32 滑窗在线学习 + 寿命区边界聚簇 + 合并腾空 | 完整主方案 |
 | `G5_ORACLE`（展示名 Oracle-Life） | 先知意图寿命档路由参考（非理论上界，仅无头实验） | 同 G4 片池模型 | 读取世界层预抽的计划持有寿命档作为路由输入（见 6.5） | 实验图中灰色虚线参考，UI 不可选 |
@@ -1259,11 +1329,11 @@ export interface LoadedInstr {
 > 纯分页离散页表模型下**不使用物理连续段外部碎片指标**。为杜绝“G3 拒绝更多申请 → 放进来的块少 → 碎片指标反而显得低（少干活显得干净）”的准入偏差，**任何碎片化指标在报告表格和图里必须与准入率/完成吞吐成对出现**。所有场景的正式横向对比统一固定模拟时长 **`T = 20000` tick**（相同时间积分窗口）。
 
 1. **容量线主指标（防准入偏差配对指标群）**：
-   - **申请准入率 `admissionRatePermille`** = `floor(最终成功拿到有效块句柄的 MALLOC 宏指令请求数 * 1000 / 发起的 MALLOC 宏指令总数)`（固定重试不重复加分母，按每个 MALLOC 宏指令最终成败计算）。
+   - **申请准入率 `admissionRatePermille`** = `floor(最终成功拿到有效块句柄的 MALLOC 宏指令请求数 * 1000 / 发起的 MALLOC 宏指令总数)`（固定重试不重复加分母，按每个 MALLOC 宏指令最终成败计算；世界层 S4/S6 逻辑任务按计划投递时计 1 次分母、最终成功才计分子，规则与普通脚本 `MALLOC` 完全一致）。**分母只统计已实际发起的 MALLOC 宏请求**（脚本已执行到的 `MALLOC` + 世界层已投递的逻辑 MALLOC）：仍在 `pendingSpawnQueue` 排队、尚未生成执行流的任务**尚未进入分母**；为避免“把大量任务堵在创建前队列里从而显得准入率高”，必须同时成对报告 `spawnPendingAtEnd` 与 `spawnStarveRetryTicks`。
    - **OOM 两级计数（口径全局唯一）**：`initialStarveCount`（含 `initialStarveSmall`、`initialStarveBig`）为底层 `sys_alloc` **每次调用返回失败**的累计次数（含后来重试成功的，反映瞬时受挫程度）；`oomRejectCount`（含 `oomRejectSmall`、`oomRejectBig`）仅统计解释器按 3.5.3 `pendingOp` 固定重试 3 次仍全败、写 0 句柄放弃申请的最终次数（6.4 返回失败处绝不直接累加 `oomRejectCount`）。
    - **确定性吞吐指标（替代模糊的“业务批次反推”）**：
      - `completedTaskCount`：正常执行 `EXIT` 结束的任务执行流数量（按 `SPAWN`/进程主执行流逐个计数，不重复计）。
-      - **`blocksFreedCount`（业务正常释放块数）**：由用户 `sys_free` 或世界层 `TIMER_FREE` 成功释放的块累计数（跨线程移交块只在最终消费者释放时计 **1** 次，`PUSH_Q`/`POP_Q` 移交不计；`EXIT_RECLAIM`、`CACHE_LRU`、`ANCHOR_CLOSE` 等内核兜底或策略回收**不计入**，天然无跨进程归属歧义，也无需向策略层发送任何业务批次提示）。
+      - **`blocksFreedCount`（业务正常释放块数）**：由用户 `sys_free` 或世界层 `TIMER_FREE` 成功释放的块累计数（含 `TIMER_FREE`；跨线程移交块只在最终消费者释放时计 **1** 次，`PUSH_Q`/`POP_Q` 移交不计；`EXIT_RECLAIM`、`CACHE_LRU`、`ANCHOR_CLOSE` 等内核兜底或策略回收**不计入**，天然无跨进程归属歧义，也无需向策略层发送任何业务批次提示）。
    - **公共空闲片池水位指标**：`freePoolFrames`、`avgFreePoolPermille`（每 `SAMPLE_STRIDE = 16` tick 采样 `freePoolFrames*1000/4096` 取整数均值）、`poolEmptyTimePermille`（采样点中 `freePoolFrames == 0` 的样本占比，G3 模式恒接近 1000 属预期私有池切分现象，容量对比主看各区私有空闲与准入吞吐）。
 2. **碎片线主指标（均配准入率与释放/吞吐指标报告）**：
    - **平均滞留字节 `meanStrandedBytes`**：某时刻碎片滞留字节定义为 **`strandedBytes(t) = nonSharedEmptySlotBytes(t) + bigTailWasteBytes(t)`**（**非共享 Slab 页**空槽字节 + 独占片尾页未用字节，与 `retainedPagePermille` 口径一致排除共享 Slab 页；注意 4.2 字节守恒式中的 `emptySlotBytes` 包含**全部**非空 Slab 页含共享页以保证凑满 16MB，两者范围用途不同不可混用）。每 `SAMPLE_STRIDE = 16` tick 采样一次累加 `sumStrandedSampledBytes`，采样点数 `sampleCount`，则 `meanStrandedBytes = floor(sumStrandedSampledBytes / max(1, sampleCount))`（时间平均被困字节数，单位字节，不随模拟总时长膨胀）。
@@ -1273,8 +1343,11 @@ export interface LoadedInstr {
    - **槽内尺寸取整碎片 `sizeRoundingWasteBytes`**：期末时刻瞬时 `Σ (slotSize - sizeBytes)`（仅作内存构成辅助展示；时间均值对比用 `meanStrandedBytes`）。
    - **Slab 整片腾空周转率**：`slabPagesRecycled`（Slab 页由非空变为完全腾空并退出占用态的次数：G4/A* 归还公共 `FreePool`，G3 归还本区私有空闲池，G1/G2/G6 归还公共 `FreePool`）与 `floor(slabPagesRecycled * 1000 / max(1, durationTicks))`；另单列 `pageRecycleCount`（实际归还**公共 FreePool** 的物理页次数，含大对象/栈/缓存独占片回池，与 `slabPagesRecycled` 不重复定义）。
 3. **寿命学习、相位跟踪与开销指标**：
-   - **相位翻转滞后（严格由无头评测外层离线计算，绝不传入 `policy/`）**：由 `tools/run_experiments.ts` 在仿真推进时**每 1 tick** 调用只读接口 `policy.getEstimateForContext(`SITE_S6_BIZ`, false, false, tick).lifeClass`（连同 `behaviorTag` 一并记录供核查）存成数组，仿真结束后由评测脚本按**标准答案表**（`t_switch = 5000` 目标 `'FAST'`、`t_switch = 12000` 目标 `'SLOW'`，此表只存在于评测脚本）离线查找每个 `t_switch` 之后**首次连续 100 个 tick（含起止共 100 个采样点）均为目标档**的首个时刻 `t_stable`，计算 `lag = t_stable - t_switch`；若到 `t=20000` 结束未出现满足条件区间则记 `-1`。字段 `phaseFlipLag1Ticks`（第一次）、`phaseFlipLag2Ticks`（第二次）、`phaseFlipLagMeanTicks`（两次有效值均值向下取整，仅一次有效取该次，均无有效值或非相位场景记 `-1`）。
-   - 其余开销与全形态指标：`movedSlots`、`compactCpuTicksSpent`（恒等于 `2 * movedSlots`）、`contextSwitchCount`、`ultSwitchCount`、`kernelDebtTicksTotal`、`carrierBlockCascadeTicks`、`crossThreadFreeCount`、`interruptCount`、`deadlineMissCount`、`abnormalLockExitCount`、`invalidFreeCount`、`invalidLockOpCount`（非持有者 `UNLOCK` 等非法锁操作次数）、`kernelStackPagesUsed`、`kernelSharedPageCount`、`busyFreeCount`（因 DMA 钉住拒绝释放或入队的次数）。
+   - **相位翻转滞后（严格由无头评测外层离线计算，绝不传入 `policy/`）**：由 `tools/run_experiments.ts` 在仿真推进时**每 1 tick** 调用只读接口 `policy.getEstimateForContext(SITE_S6_BIZ, false, false, tick).lifeClass`（连同 `behaviorTag` 一并记录供核查）存成数组，仿真结束后由评测脚本按**标准答案表**（`t_switch = 5000` 目标 `'FAST'`、`t_switch = 12000` 目标 `'SLOW'`，此表只存在于评测脚本）离线查找每个 `t_switch` 之后**首次连续 100 个 tick（含起止共 100 个采样点）均为目标档**的首个时刻 `t_stable`，计算 `lag = t_stable - t_switch`；若到 `t=20000` 结束未出现满足条件区间则记 `-1`。字段 `phaseFlipLag1Ticks`（第一次）、`phaseFlipLag2Ticks`（第二次）、`phaseFlipLagMeanTicks`（两次有效值均值向下取整，仅一次有效取该次，均无有效值或非相位场景记 `-1`）。
+   - 其余开销与全形态指标：`movedSlots`、`compactCpuTicksSpent`（恒等于 `2 * movedSlots`）、`contextSwitchCount`、`ultSwitchCount`、`kernelDebtTicksTotal`、`carrierBlockCascadeTicks`、`crossThreadFreeCount`、`interruptCount`、`deadlineMissCount`、`abnormalLockExitCount`、`invalidFreeCount`、`invalidLockOpCount`（非持有者 `UNLOCK` 等非法锁操作次数）、`kernelStackPagesUsed`（期末存活 `isKernelStack` 内核栈块 `pfns.length` 之和）、`kernelSharedPageCount`、`busyFreeCount`（因 DMA 钉住拒绝释放或入队的次数），以及本轮补齐的 3 个栈/派生队列指标（全部为期末瞬时值或累计整数值）：
+     - **`stackPagesInInfrastructurePool`**：期末所有 `stackBlockIds` 中未 `freed` 栈块（内核栈 + 用户栈）的 `pfns.length` 之和（G3 下严格等于 `Σ_z |infrastructureInUsePfns(z)|`；G4/A* 下等于 `fallbackZoneId` 区中存活栈页数；G1/G2/G6 下等于 `owner=-2` 占用片中的栈页片数，三种 `poolMode` 由同一求和口径得出）；
+     - **`spawnStarveRetryTicks`**：外部 `pendingSpawnQueue` 或脚本 `SPAWN_STACK_RETRY` 每次因栈片不足而推迟一次 20 tick 重试时累加 `20` 的累计 tick 数（各策略同重试间隔，反映创建饥饿总代价）；
+     - **`spawnPendingAtEnd`**：仿真结束时刻 `pendingSpawnQueue` 中尚未完成创建的任务项数 + 仍处 `SPAWN_STACK_RETRY` 且 `remaining > 0` 的执行流数（尚未进入 `admissionRatePermille` 分母的排队压力直接可见）。
 
 ### 8.3 跑批规模（默认已砍 MLFQ，精确核算 **2310 局**；若加回 MLFQ 则为 2340 局）、并行执行与自动产出文件
 
@@ -1328,7 +1401,7 @@ OS-course-design/
 ├── SimOS模拟操作系统详细设计方案.md        # 本文档（v2.5 唯一权威设计依据）
 ├── README.md
 ├── .gitignore                            # node_modules/ dist/ release/ results/（A）
-├── .npmrc                                # 国内 npm/Electron 镜像加速（D 在 D1 最先写入并提交，内容见 10.2）（D）
+（注：不提交根目录 .npmrc；国内 npm/Electron 镜像配在各开发机用户级 ~/.npmrc 或环境变量 ELECTRON_MIRROR，见 10.2）
 ├── .dockerignore                         # node_modules、dist、release、results、.git、*.log（D）
 ├── index.html                            # 【根目录！】Vite 入口 HTML，引用 /src/ui/main.ts（D）
 ├── package.json                          # "main": "electron/main.cjs"（A 维护合并）
@@ -1603,6 +1676,7 @@ export interface ZoneSummary {
   zoneId: ZoneId;
   ownedCount: number;                        // 当前名下非空页片数 n_z
   privateFreeCount?: number;                 // 仅 G3 固定配额模式返回：本区私有空闲片数（供 G3_QUOTA 份额条绘制）
+  infrastructureInUseCount?: number;         // 仅 G3 固定配额模式返回：本区 privateFreePfns 借给基础设施栈尚未归还的片数（G3 份额条第三段，保证段宽和=4096）
   slabPageCount: number;                     // 当前非共享 Slab 页总数（供压力微调）
   retainedPermille: number;                  // 当前非共享半满滞留页比例千分比
   partialPagesByClass: Record<string, number>; // slotSize 字符串 -> 未满 Slab 页数
@@ -1637,7 +1711,7 @@ export interface TickPolicyAdvice {
   maxReclaimPages: number;
 }
 
-// ---------- 指标与渲染快照类型（字段与 8.2 指标清单一一对应，共 38 个数值字段） ----------
+// ---------- 指标与渲染快照类型（字段与 8.2 指标清单一一对应，共 41 个数值字段） ----------
 export interface MetricsSnapshot {
   durationTicks: number;
   freePoolFrames: number;
@@ -1651,7 +1725,7 @@ export interface MetricsSnapshot {
   oomRejectSmall: number;
   oomRejectBig: number;
   completedTaskCount: number;
-  blocksFreedCount: number;                // 用户 sys_free 成功正常释放的块数（吞吐配对主指标）
+  blocksFreedCount: number;                // 用户 sys_free 或世界层 TIMER_FREE 成功正常释放的块数（吞吐配对主指标）
   meanStrandedBytes: number;               // 时间平均滞留字节（非共享 Slab 空槽 + 大对象尾页浪费）
   strandedByteTicksPerFreedBlock: number;  // floor(sumStrandedSampledBytes * 16 / max(1, blocksFreedCount))
   phaseFlipLag1Ticks: number;              // 由无头评测脚本离线计算填入（非相位场景 -1）
@@ -1677,18 +1751,22 @@ export interface MetricsSnapshot {
   kernelStackPagesUsed: number;
   kernelSharedPageCount: number;
   busyFreeCount: number;
+  stackPagesInInfrastructurePool: number;   // 期末存活栈块（内核栈+用户栈）占用物理页片总数（G3 下等于 Σ infrastructureInUsePfns）
+  spawnStarveRetryTicks: number;             // 因栈片不足推迟 20 tick 栈创建重试累计的等待 tick 数
+  spawnPendingAtEnd: number;                 // 期末仍在 pendingSpawnQueue / SPAWN_STACK_RETRY 中未完成的待创建请求项数
 }
 
 export interface MemoryRenderSnapshot {
   layoutMode: 'ZONES' | 'GLOBAL_POOL' | 'G3_QUOTA'; // 分别对应寿命分区份额条、两段全局混放条、G3 配额占用+私有空闲份额条
   zoneIndex: Uint8Array;        // 4096 项：255=FreePool，254=owner=-2 全局占用，0..K-1=zones 数组索引
   fillPermille: Uint16Array;    // 【Uint16Array，切勿用 Uint8Array】存 0..1000 千分比，Uint8Array 会在 256 处溢出回绕！
-  flagBits: Uint8Array;         // 位标志：1=内核栈、2=DMA 钉住(pinnedSlotCount>0)、4=共享 Slab 页、8=G3 区私有空闲页
+  flagBits: Uint8Array;         // 位标志：1=内核栈、2=DMA 钉住(pinnedSlotCount>0)、4=共享 Slab 页、8=G3 区私有空闲页、16=G3 基础设施借用栈页
 }
 
 export interface IMemoryManager {
   sysAlloc(req: KernelAllocRequest): AllocOutcome;
-  sysFree(actorPid: number, actorKseId: number, actorUtid: number | null, blockId: number, tick: number): boolean;
+  sysFree(actorPid: number, actorKseId: number, actorUtid: number | null, blockId: number, tick: number): boolean; // 用户态唯一释放入口，固定 reason='SYS_FREE'
+  releaseNaturalByTimer(blockId: number, expectedOwnerTag: string, tick: number): boolean; // 世界层自然到期内部接口（仅 S4/S6 定时器调）：内部校验 !freed 且 handleHolders.has(expectedOwnerTag)，复用 freeBlockInternal 写 reason='TIMER_FREE'；若持有者不符或 dmaPinCount>0 返回 false 且不改任何状态、不置 pendingExitReclaim、不计 invalidFreeCount
   kernelFreeInternal(blockId: number, tick: number, reason: 'CACHE_LRU' | 'ANCHOR_CLOSE' | 'EXIT_RECLAIM'): boolean; // 内部幂等释放，断言 isKernelOwned 或属于退出清理块
   releaseProcessResources(pid: number, tick: number): number;
   drainGlobalQueues(tick: number): number; // 测试/收尾清场：释放全局队列中尚未被消费的驻留块并清空队列，返回回收块数
@@ -1704,18 +1782,21 @@ export interface IMemoryManager {
 
 // MemoryManager 构造注入依赖（由 kernel.ts 总装层注入，B 绝不反向 import A/C 内部文件）：
 export interface ProcessPageTableHandle {
-  pageTable: Map<number, PageTableEntry>;
-  pfnToVpn: Map<number, number>;
-  vpnBitmap: Uint32Array;
-  deferredMappingCount: number;
-  isZombie: boolean;
+  pid: number;                     // 所属进程 PID（IRQ1 延迟收尾按 b.ownerPidForMapping 找回本句柄）
+  pageTable: Map<number, PageTableEntry>; // 与 PCB.pageTable 同一 Map 引用
+  pfnToVpn: Map<number, number>;   // 与 PCB.pfnToVpn 同一 Map 引用
+  vpnBitmap: Uint32Array;          // 与 PCB.vpnBitmap 同一数组引用
+  deferredMappingCount: number;    // 【全系统唯一存储处，PCB 不再存同名字段】仅 mappingScope==='PROCESS' 块首次转延迟时 +1、IRQ1 解绑后 -1
+  isZombie: boolean;               // 进程已退出但仍有映射保留（不可调度，PCB.state 仍为 'TERMINATED'）
+  isDestroyed: boolean;            // 私有页表已销毁并释放 VPN 资源后置 true（防重复销毁）
 }
 
 export interface MemoryDeps {
   isAnchorReclaimEnabled(): boolean;                           // 总装层返回当前策略 switches.enable_anchor_bind
-  poolMode: 'GLOBAL' | 'G3_QUOTA' | 'LIFETIME_ZONES';
+  poolMode: 'GLOBAL' | 'G3_QUOTA' | 'LIFETIME_ZONES';           // 构造期注入只读配置，与 6.5 配对表一致；切策略重建 MemoryManager 时按新策略重新传入
   fallbackZoneId: ZoneId;                                      // K=2 为 Z_SLOW，K=3/5 为 Z_NORMAL
-  getPolicySwitches(): Readonly<Record<string, boolean>>;
+  getPolicySwitches(): Readonly<PolicySwitches>;                // 强类型开关视图，禁止宽泛 Record<string, boolean>（开关名拼错编译期即报错）
+  getCurrentAllocCallOrdinals(): { logicalTaskOrdinal: number; siteCallOrdinalInTask: number; refTick: number } | null; // 仅供无头 G5 实验包装器查询当前宏调用序号：普通脚本取当前 ctx.logicalTaskOrdinal、ctx.siteCallCounts.get(allocSiteId) 与 ctx.currentAllocRefTick；世界层逻辑任务返回其预置三元组；普通策略组不读取
   decideAllocation(req: KernelAllocRequest, zones: ZoneSummary[], pressure: GlobalPressureView): AllocDecision;
   reclaimCleanPageCache(targetFrames: number): number;         // 指向 A 的 devices.ts：A 内按 LRU 选干净未钉住项，先删 pageCache 索引再调 kernelFreeInternal
   getProcessPageTable(pid: number): ProcessPageTableHandle;   // B 统一维护页表、反查表、VPN 位图和延迟映射计数
@@ -1734,6 +1815,7 @@ export interface IPolicyEngine {
 > **跨模块职责闭环补充（彻底消除 A/B 页缓存 UAF 与循环依赖）**：
 > - `closeAnchor` 不是 `IMemoryManager` 的方法——它属于 **A 的 `devices.ts` 页缓存管理器**（正文 `sys_close` 调用的 `closeAnchor` 即指 A 侧该函数），由 A 先清理 `pageCache` 索引表（必要时先同步写回脏页），再逐个调用 B 的 `memory.kernelFreeInternal(...)` 释放物理块。
 > - `MemoryManager` 缺片救急时只能通过构造注入的 `MemoryDeps.reclaimCleanPageCache` 回调请求 A 回收页缓存，并通过 `isAnchorReclaimEnabled()` 查询开关状态；B 绝不持有、遍历或删除 A 的 `pageCache` Map，也不 import C 的 `presets.ts`。A 调用 B 仅通过 `IMemoryManager`（`kernelFreeInternal`/`sysAlloc`），单向依赖无环。
+> - **`decideAllocation` 注入链（G5 Oracle 唯一实验入口）**：`Kernel` 构造器最后一个可选参数接收 `options?: { decideAllocationOverride?: (req: KernelAllocRequest, zones: ZoneSummary[], pressure: GlobalPressureView) => AllocDecision }`。总装层组装 `MemoryDeps.decideAllocation` 时采用 `options?.decideAllocationOverride ?? policyEngine.decide.bind(policyEngine)`。桌面 UI 与普通无头组别均不传 `options`；只有 `tools/run_experiments.ts` 在 G5 局构造该覆盖函数（闭包内查询 `computePlannedHoldTicks` 并调用 `oracle_policy.ts`）。`src/core/kernel.ts` 只接收函数类型签名，**绝不 import `oracle_policy.ts` 或任何实验目录代码**，AST 导入白名单检查不受影响。
 
 （注：`IPolicyEngine.getEstimateForContext` 需要拿到该上下文在途块超龄统计，由 C 的 `ProfileStore` 内部直接向 `LifecycleMonitor` 的只读在途表接口查询——两者同在 C 的 `policy/` 目录内部，不违反任何目录边界。）
 
@@ -1972,9 +2054,9 @@ services:
 
 - [ ] 未装 Node、未装开发环境的 **Windows 10/11 干净电脑**直接双击 `SimOS-Portable-1.0.0.exe`（**SmartScreen 提示说明**：若软件是从浏览器/网盘下载，Windows 可能对未签名 exe 弹蓝色“Windows 已保护你的电脑”拦截页，点击“更多信息 → 仍要运行”即可；用 U 盘直拷通常不带网络标记不会触发；5 秒计时从跳过 SmartScreen 确认、程序主进程启动起算），5 秒内弹出**独立桌面窗口**（非浏览器标签页），图标正常、无白屏、开发者工具控制台 0 报错；NSIS 安装包（若已构建）能正常安装创建桌面快捷方式。
 - [ ] （加分项，有 Mac 条件或云端包已出才打勾）macOS 打开对应 `.dmg` 或解压 `.zip`，按说明 `xattr -cr` 后能正常启动 ad-hoc 签名的 `SimOS.app`。
-- [ ] 主界面“动态份额伸缩条”与 64×64 页片矩阵工作正常：人为让某一个寿命区负载完全归零后，该区份额在伸缩条上宽度变 **0**，页片矩阵里也没有该区颜色的空闲残留片（验证零私囤 I2）。
+- [ ] 主界面“动态份额伸缩条”与 64×64 页片矩阵工作正常：人为让某一个寿命区（选非 `fallbackZoneId` 的区，排除内核缓存/栈页固有驻留影响）负载完全归零后，该区份额在伸缩条上宽度变 **0**，页片矩阵里也没有该区颜色的空闲残留片（验证零私囤 I2）。
 - [ ] 切换到 **`G1_FF` 或 `G6_SITE_ONLY`**：顶部份额条切换为“灰蓝全局占用 + 深灰 FreePool”两段，矩阵上没有伪装成寿命区的绿色普通页（验证 `owner=-2` 标记与染色正确）；跑 S2 时 `G1` 页面里肉眼可见混杂多站点块且存在大量**半满滞留页**（页内仅剩少量慢块存活、大片空槽退不回 FreePool；G1 同样遵守空页即解绑归还，不存在全空死页私囤），切到 `G4` 颜色分带清晰、半满滞留页显著减少。
-- [ ] 切换到 **`G3` 固定配额**：自检 `verifyInvariants` 走 `I1-G3` 分支不报 I2 错误；份额条显示“各区占用 + 各区私有空闲（同色斜纹）”，各区私有空闲明显时不外借，份额条总宽恒为 100%。
+- [ ] 切换到 **`G3` 固定配额**：自检 `verifyInvariants` 走 `I1-G3` 分支不报 I2 错误；份额条显示“各区业务占用 + 各区私有空闲（同色斜纹）+ 栈借用短段”，**业务私有空闲明显时业务申请绝不跨区借用**（基础设施栈临时借用释放后原路归还来源区 `privateFreePfns`、不沉淀 `infrastructureFree`），`ownedCount + privateFreeCount + infrastructureInUseCount + FreePool` 恒等于 4096、**份额条总宽恒为 100%**；连续多轮创建销毁线程后 `privateFreePfns` 恢复原水位（无单向棘轮）。
 - [ ] 演示 **`f = 0` 语义核对**：手动触发短寿洪峰把公共池深灰段压到 0 后，份额伸缩条寿命区宽度不再增长，但已有 partial 页空槽仍可能继续分配成功；系统不会瞬间卡死或提前强收用户内存。
 - [ ] 对比实验演示正常：切到 `G3`（固定配额）跑 S5 洪峰能观察到偏斜区配额耗尽、准入率下降与最终 OOM，切回 `G4` 改善；跑 S2 能看到 G4 相比 G1/G2 半满滞留更低且准入吞吐成对展示；跑 S4 能看到初期中性页混住后逐渐分流；跑 S6 能看到寿命标签经数千 tick 自然排空后两轮翻转（讲清楚排空滞后原因）。
 - [ ] 进入视图二“全形态映射实验室”，点击 I/O 阻塞按钮能看到 KLT 只阻塞单个、ULT M:1 整组连带、LWP 静态 M:N 部分载体连带（以及切换 N 值的对比）的真实差异；T1 栈统计显示总栈 **96/36/48/4 片**口径一致。
@@ -1998,7 +2080,7 @@ services:
 
 | 天数与日历 | A（内核/全形态调度） | B（页片池/页表/指标/跑批器） | C（寿命感知/策略/解释器） | D（桌面软件/视觉/打包/文档） | 当日硬门禁（只验工程正确性与契约） |
 | --- | --- | --- | --- | --- | --- |
-| **D1 · 12/27（今天）** | 先用 1~2 小时最小契约原型核对关键字段（创建 KSE/UCB→MALLOC→pin→退出→defrag 走查），写 `types.ts` 全量字段（按本版 v2.5 含 `callFrames`/`pendingOp`/`MutexRecord`/UCB `blockUntilTick`/`pageKind`/`mappingScope`/`pendingExitReclaim` 等）、`prng.ts`、**AST 版 `check_boundaries.mjs`**（导出 `checkBoundaries`）、`package.json` | 建 `pool.ts/zone.ts/slab.ts/invariants.ts` 骨架，实现 `FreePool` 领片/还片与 `fast` 自检 O(1) 增量计数 | 建 `policy/` 骨架与 `presets.ts`（K=3/2/5、G1~G4/G6 真值表与映射表、先验表）；熟悉 `ExecHost` | `main.cjs`（含 `仿真` 菜单）/`preload.cjs`、`vite.config.ts`、根 `index.html`、最小 `src/ui/main.ts`（订阅 `onMenuAction` 六个动作映射）与占位、`tests/smoke.test.ts`、`.dockerignore`、**`.npmrc`（国内 Electron 镜像，最先写好）** | `npm run verify` 一次通过（有 smoke 测试、根 `index.html` 找得到）；Electron 窗口弹出；`npm run pack:win` 出空壳便携包双击不白屏；`types.ts` 进入 D1–D4 软冻结 |
+| **D1 · 12/27（今天）** | 先用 1~2 小时最小契约原型核对关键字段（创建 KSE/UCB→MALLOC→pin→退出→defrag 走查），写 `types.ts` 全量字段（按本版 v2.5.2 含 `callFrames`/`pendingOp`/`MutexRecord`/UCB `blockUntilTick`/`pageKind`/`mappingScope`/`pendingExitReclaim` 等）、`prng.ts`、**AST 版 `check_boundaries.mjs`**（导出 `checkBoundaries`）、`package.json` | 建 `pool.ts/zone.ts/slab.ts/invariants.ts` 骨架，实现 `FreePool` 领片/还片与 `fast` 自检 O(1) 增量计数 | 建 `policy/` 骨架与 `presets.ts`（K=3/2/5、G1~G4/G6 真值表与映射表、先验表）；熟悉 `ExecHost` | `main.cjs`（含 `仿真` 菜单）/`preload.cjs`、`vite.config.ts`、根 `index.html`、最小 `src/ui/main.ts`（订阅 `onMenuAction` 六个动作映射）与占位、`tests/smoke.test.ts`、`.dockerignore`、**用户级镜像配置说明**（配本机 `~/.npmrc` 或 `ELECTRON_MIRROR` 环境变量，**严禁提交根目录 `.npmrc`**） | `npm run verify` 一次通过（有 smoke 测试、根 `index.html` 找得到）；Electron 窗口弹出；`npm run pack:win` 出空壳便携包双击不白屏；`types.ts` 进入 D1–D4 软冻结 |
 | **D2 · 12/28** | 进程主 KSE、`RR` 调度、`syscall` 总线（MALLOC/FREE/TOUCH/SLEEP）与 IRQ1 唤醒；`kernelDebtTicks` 与 `remainingQuantumTicks` 同步扣减；`${pid}:${name}` 进程内锁表 | 6 档尺寸 Slab 槽分配释放、`recycleIfPageEmpty` 统一解绑并即还 `FreePool`；标准 `vpn→pfn` 与 `pfnToVpn`、三类映射表（`kernelSharedPageTable`、`kernelPageTable`）与 `mappingScope` 翻译 | **编写 `world/interpreter.ts`**（统一 `stepContext`，支持 CALL/RETURN/MALLOC/FREE/TOUCH/IO_READ/LOOP/YIELD/EXIT 与 3.5.3 固定 OOM 重试宏） | 64×64 页片矩阵画布与播放/暂停/倍速/单步接真实内核；写 `dev-electron.mjs` | 页片矩阵随真实分配释放变色；`pool` 守恒 `fast` 自检绿；解释器小脚本跑通创建到退出；`sys_free` 不误删同页其它槽 `PTE` 单测过 |
 | **D3 · 12/29** | **全形态攻坚**：KSE/UCB 分离、16KB 内核栈 + **KLT 2 片用户栈**、ULT/LWP/**静态 M:N**（不做动态重绑定）/Fiber 创建、`UltDispatcher` M:1 与静态 M:N；`mutex`/`sem`/`queue` 句柄移交 | 块 `vaddr/vpnBase` 与句柄间接寻址、全局共享页表移交后跨线程访问、`dmaPinCount` 与 `pinnedSlotCount` 双计数钉页 + IRQ1 减计数 | 写完 `interpreter.ts` 剩余指令（锁/信号量/全局队列 `PUSH_Q`/`POP_Q`/`SPAWN_*` 宏）并交样例给 A 联调；写各负载 `templates.ts` | 进程/线程树与 CPU 面板；视图二三层连线与“一键 I/O 阻塞”按钮；GitHub Actions Win 工作流先通 | **KLT 阻塞不连带（且 KLT 有 2 片用户栈）、ULT M:1 阻塞整组连带、LWP 静态 N 部分连带、Fiber 不占物理栈块**单测全绿；并发 2 块同页 DMA 钉页互不提前解钉测试过；互斥锁 `ownerTag` 非持有者 `UNLOCK` 拒绝、ULT 持锁退出标 `ORPHANED` 单测过 |
 | **D4 · 12/30** | `PRIORITY` 调度（**不做 MLFQ**）、孤儿锁 `abnormalLockExitCount`、`kflushd` 与 `kreclaimd` 内核线程、进程退出清理私有锁/块与三张映射表解绑 | G3 固定配额私有片池分支、大对象离散片组、`metrics.ts`（准入率/最终 OOM/`blocksFreedCount`/`strandedByteTicksPerFreedBlock`）；**实现 `defrag.ts`**（含 `pageLifeClass` 目标匹配与完整 `PTE.refCount`/`vpnBase`/解绑更新） | `LifecycleMonitor` 滑窗统计、`disk`/`net` 分离 `BehaviorTag` 分类、`activeInFlight` 维护；开始写 `ProfileStore` 与 `inferencer.ts`；**提前写出 S2、S4、S6 三个核心场景生成器初版与对应模板参数** | 动态份额伸缩条（含 G1/G2/G6 灰蓝两段模式）+ 合并腾空流光简化动画；说明书“系统总体架构与全形态”个人初稿 | `npm run verify` 全绿；`test_defrag_unmaps_old_vpn_and_recycles_pte` 通过（腾空页无幽灵映射，旧 `pfn` 重分配后老进程访问不到）；`defrag` 同步 `kernelDebtTicks` 真扣 |
@@ -2010,7 +2092,7 @@ services:
 | **1/5（周二：考试 + 评优预验收）** | 上午全力考试 | 下午携带全部交付物参加预验收 | 下午参与预验收答辩问答 | 下午评优预验收按要求提交**全部代码与打印版报告**；晚上只做 30 分钟轻量走场（不再改代码） | 预验收材料 100% 齐套提交，现场问题只记录不临时改崩代码 |
 | **1/6（周三：正式答辩）** | 陈述第 1 段（P1–P3，75s）+ 主答全形态 Q&A | 陈述实验段 + 主答页片池/MMU/双栈同构 Q&A | 陈述机制段（P4–P5，75s）+ 主答寿命学习 Q&A | 翻页控场/计时提醒 + 负责 P7 实操与收尾（P7/P10/P11）+ 主答软件交付 Q&A | 正式陈述严格控制在 **7 分钟以内**（目标 6 分 40 秒，红线 <8 分钟） |
 
-> **D1 当晚启动现实说明（重要）**：D1（12/27）正式开工时已是晚间，小时级时间预算有限。**今晚执行顺序严格为：先写 `.npmrc` 并跑通 `npm ci`（避免 Electron 二进制下载卡死）→ 用约 1~2 小时最小闭环核对后优先写全 `types.ts`（合并 3.2.4/4.6/9.4 全部字段含 `callFrames`/`pendingOp`/`pageKind`/`SEM_WAIT`，严禁仓促漏字段）并打通 `npm run verify`（smoke）完成软冻结 → 再跑空壳 `npm run pack:win`；若当晚 `types.ts` 收尾较晚，空壳打包双击验收最迟顺延到 12/28 上午第一件事补做（不得为此压缩 D2 解释器联调）。**
+> **D1 当晚启动现实说明（重要）**：D1（12/27）正式开工时已是晚间，小时级时间预算有限。**今晚执行顺序严格为：先配好本机用户级镜像（或 `ELECTRON_MIRROR` 环境变量）再跑通 `npm ci`（不提交根 `.npmrc`，避免 Electron 二进制下载卡死）→ 用约 1~2 小时最小闭环核对后优先写全 `types.ts`（合并 3.2.4/4.6/9.4 全部字段含 `callFrames`/`pendingOp`/`pageKind`/`SEM_WAIT`，严禁仓促漏字段）并打通 `npm run verify`（smoke）完成软冻结 → 再跑空壳 `npm run pack:win`；若当晚 `types.ts` 收尾较晚，空壳打包双击验收最迟顺延到 12/28 上午第一件事补做（不得为此压缩 D2 解释器联调）。**
 
 ### 11.3 AI 协作铁律（0 人工手写代码保障）
 
@@ -2021,8 +2103,8 @@ services:
 严格遵守：
 1. 只允许修改这些文件：<列出本次授权文件路径>。不要改 src/core/types.ts、package.json 或其它未列文件。
    若发现 types.ts 缺少信息，只能向负责人 A 提议新增【可选字段】或新类型（D1–D4 软冻结期），禁止改已有字段名/类型/删字段。
-2. 共享类型一律 import 自 src/core/types.ts，注释和界面文案全部中文。严禁写 any / as any / @ts-ignore（AST 脚本直接报错）。策略层 import 只能用 './' 同目录、'../types' 和 '../prng'。owner 数组是 Int16Array 整数编码（0..K-1 区索引、-1 FreePool、-2 全局混放占用），绝不与字符串 ZoneId 直接比较。私有块释放遵循同进程共享堆（ownerPid 匹配即可），已 freed 块内部清理幂等跳过、外部 sys_free 计 invalidFreeCount；寿命滑窗只学 SYS_FREE 样本，栈与内核缓存不进学习窗口。页缓存索引表归 A 所有，释放必须先由 A 删索引再调 kernelFreeInternal，B 缺片只能调注入的 reclaimCleanPageCache 回调。
-3. 内存底座铁律（G4 主方案）：区名下不允许私囤全空页片——任何页片 liveSlots 归 0 必须调用 recycleIfPageEmpty 先从映射表删除 vpn 的 PTE 和反向表项、再归还 FreePool（G4/A* 公共池分区模式满足 FreePool.size + Σ ownedPfns.size === 4096；G3 固定配额模式豁免 I2、满足 I1-G3 各区私有配额守恒，基础设施栈页单列且本区业务空闲片绝不外借；G1/G2/G6 全局混放模式占用片标 owner=-2 且同样空即解绑归还）。句柄与 DMA 铁律：所有未释放块 handleHolders.size === refCount === 1（队列驻留时持有者标签为 'QUEUE:'+queueName，进程退出但 DMA 未完的延迟回收标签为 'KERNEL:DEFERRED_RECLAIM'），sys_free 与 PUSH_Q 必须拒绝 dmaPinCount>0 的块并累加 busyFreeCount，IRQ1 解钉后才对 pendingExitReclaim 块执行回收。非共享私有页严格同 ownerPid；所有 isShared 块映射进 kernelSharedPageTable，共享块句柄移交 BlockRecord.refCount 恒等于 handleHolders.size。页表项 PTE 只含 {vpn, pfn, refCount, zoneTag}，严禁加 byteOffsetInPage；物理地址只按 PTE[vpn].pfn*4096 + (vaddr % 4096) 算，defrag 改 vaddr 必须同步改 vpnBase 与新旧 PTE.refCount。
+2. 共享类型一律 import 自 src/core/types.ts，注释和界面文案全部中文。严禁写 any / as any / @ts-ignore（AST 脚本直接报错）。策略层 import 只能用 './' 同目录、'../types' 和 '../prng'。owner 数组是 Int16Array 整数编码（0..K-1 区索引、-1 FreePool、-2 全局混放占用），绝不与字符串 ZoneId 直接比较。私有块释放遵循同进程共享堆（ownerPid 匹配即可），已 freed 块内部清理幂等跳过、外部 sys_free 计 invalidFreeCount；寿命滑窗只学 SYS_FREE 和 TIMER_FREE 两类自然释放样本（EXIT_RECLAIM/CACHE_LRU/ANCHOR_CLOSE 只清在途表不进滑窗），栈与内核缓存不进学习窗口。自然到期释放必须走 releaseNaturalByTimer（校验持有者标签）且仅当 localVars.get(varName)===blockId 才清变量。页缓存索引表归 A 所有，释放必须先由 A 删索引再调 kernelFreeInternal，B 缺片只能调注入的 reclaimCleanPageCache 回调。
+3. 内存底座铁律（G4 主方案）：区名下不允许私囤全空页片——任何 Slab 页 liveSlots 归 0 必须调用 recycleIfPageEmpty 先从映射表删除 vpn 的 PTE、反向表项并归还 vpn 位图，再按 poolMode 归还片源（G4/A* 回公共 FreePool 并满足 FreePool.size + Σ ownedPfns.size === 4096；G3 固定配额模式豁免 I2、Slab 回 privateFreePfns，满足 |privateFreePfns|+|ownedPfns|+|infrastructureInUsePfns|===quota_z 且 FreePool.size===0，严禁出现 infrastructureFreePfns；基础设施栈是 Frame-Group 走 recycleFrameGroupBlock，G3 借自 privateFreePfns 就按 infraOriginZone 原池归还、绝不进公共 FreePool，业务空闲片绝不跨区用于业务分配；G1/G2/G6 全局混放模式占用片标 owner=-2 且空即解绑归还 FreePool）。deferredMappingCount 只存于 ProcessPageTableHandle，freeBlockInternal 先查 b.freed 再查 b.pendingExitReclaim 幂等返回，转延迟立即移出 privateBlocks 且只对 mappingScope==='PROCESS' 加计数。句柄与 DMA 铁律：所有未释放块 handleHolders.size === refCount === 1（队列驻留时持有者标签为 'QUEUE:'+queueName，进程退出但 DMA 未完的延迟回收标签为 'KERNEL:DEFERRED_RECLAIM'），sys_free 与 PUSH_Q 必须拒绝 dmaPinCount>0 的块并累加 busyFreeCount，IRQ1 解钉后才对 pendingExitReclaim 块执行回收。非共享私有页严格同 ownerPid；所有 isShared 块映射进 kernelSharedPageTable，共享块句柄移交 BlockRecord.refCount 恒等于 handleHolders.size。页表项 PTE 只含 {vpn, pfn, refCount, zoneTag}，严禁加 byteOffsetInPage；物理地址只按 PTE[vpn].pfn*4096 + (vaddr % 4096) 算，defrag 改 vaddr 必须同步改 vpnBase 与新旧 PTE.refCount。
 4. 如果改 src/core/policy/：禁止 import 非白名单模块（不许 import ../kernel、../process、../memory 或 world），禁止在代码逻辑里出现未来寿命字段或场景提示字段，禁止 Math.random/Date.now/performance.now（用 ../prng）。
 5. 完成后自己在终端逐行运行（PowerShell 交互行不要用 &&，请换行执行）：
    npm run typecheck
@@ -2053,30 +2135,32 @@ services:
 
 **B 负责（`tests/b_memory.test.ts` —— 零预留页片池与标准 MMU 核心证明）**：
 - `test_pool_invariants_zero_reservation`：G4 模式下执行 50,000 次随机 `sysAlloc` / `sysFree` / `compact` / `releaseProcessResources` 混合操作：**每次操作后 `verifyInvariants('fast')` 返回空数组**；**每 1000 次操作调用一次 `verifyInvariants('deep')` 并断言返回空数组**（含 `owner=-2` 分支的 G1/G6 也各跑 5000 次验证通用守恒）。
-- `test_byte_conservation_identity`：每次 deep 检查时验证 `livePayloadBytes + sizeRoundingWasteBytes + emptySlotBytes + bigTailWasteBytes + freePoolFrames*4096 === 16777216` 精确成立。
+- `test_byte_conservation_identity`：每次 deep 检查时验证统一恒等式 `livePayloadBytes + sizeRoundingWasteBytes + emptySlotBytes + bigTailWasteBytes + freePoolFrames*4096 + g3PrivateFreeBytes === 16777216` 精确成立（其中 `g3PrivateFreeBytes = Σ_z |privateFreePfns(z)|*4096`，非 G3 模式恒为 0；存活栈块 `sizeBytes` 已完整含在 `livePayloadBytes` 中，不重复加计）。
 - `test_empty_zone_owns_zero_pages`：给快区分配若干块再全部释放，断言快区 `ownedPfns.size === 0`、无残留 `PTE` 指向已回池 `pfn`，`FreePool.size` 恢复 4096。
 - `test_standard_mmu_no_byteoffset_in_pte`：断言 `PageTableEntry` 对象键不含 `byteOffsetInPage` 和 `blockId`；同页 4 个 1024B 块共享同一 `vpn` 时 `vaddr` 偏移为 0/1024/2048/3072，用严格标准 MMU 公式算出的 `PA` 精确等于 `pfn*4096 + {0,1024,2048,3072}` 且两两不相交；搬移一个槽后句柄不变、按新 `vaddr` 用 MMU 公式精确落到新物理槽。
 - `test_defrag_unmaps_old_vpn_and_recycles_pte`（专防页表解绑漏写）：构造 3 个非共享半满页整理腾空至少 1 个源页，断言源页 `vpn_old` 已从 `pcb.pageTable` 删除且 `oldPfn` 已从 `pfnToVpn` 删除；随后触发 `oldPfn` 被另一进程重新领用，原进程页表无任何项指向 `oldPfn`，搬移块 `b.vpnBase === Math.floor(b.vaddr/4096)`、`b.vpnCount===1`，且源页其余仍存活页 `PTE.refCount` 恒等于页 `liveSlots`（不误删邻居映射）。
 - `test_dma_pin_refcount_concurrent`（防布尔覆盖 Bug）：同一 Slab 页内块 A 与块 B 先后发起 `pinUserBuf=true` DMA（页 `pinnedSlotCount` 变 2）→ 第 1 次 IRQ1 完成 A 后 `pinnedSlotCount === 1`，此时跑 `compact` **绝不能搬动该页** → 第 2 次 IRQ1 完成 B 后 `pinnedSlotCount === 0` 才允许整理；另测同一块重复 pin 两次只增加计数并在两次 IRQ1 后归零。
 - `test_dma_inflight_free_and_exit_safety`（防钉住期释放计数错乱与 UAF）：块 C 处于 `dmaPinCount > 0` 时调用 `sys_free` 返回 `false` 且 `busyFreeCount + 1`、页 `pinnedSlotCount` 不变；若执行该进程 `releaseProcessResources`，断言块 C 物理页未归还 FreePool、块 `pendingExitReclaim === true` 且 `handleHolders` 为 `{'KERNEL:DEFERRED_RECLAIM'}`（`size===1`）；触发 IRQ1 完成后断言 `dmaPinCount` 归 0（非负）、页计数同步减 1 且块 C 最终被解绑释放（若页无其它活槽则归还 FreePool 且无幽灵 PTE）；同时验证 `pinUserBuf=true, nonBlock=true` 组合被强制阻塞至 IRQ1。
-- `test_zombie_page_table_until_dma_unpin`：进程退出时仍有 DMA 钉住块，断言进程进入不可调度僵尸状态、PTE 和 VPN 位图保持；最后一次 IRQ1 解钉后才销毁页表、释放 VPN 并归还物理片。
+- `test_zombie_page_table_until_dma_unpin`：进程退出时仍有 DMA 钉住私有块，断言 `mappingHandle.isZombie === true` 且 `pcb.state === 'TERMINATED'`（**不断言也不实现不存在的 `PCB.state === 'ZOMBIE'`**）、`PCB` 上无 `deferredMappingCount` 属性、PTE 和 VPN 位图保持；在进程已退出后**再次调用** `freeBlockInternal` 或重复触发退出清理钩子，断言该块的私有 `deferredMappingCount` 始终为 1（`pendingExitReclaim` 幂等保护生效）；再构造一个本进程持有的**共享 DMA 钉住块**同时退出，断言它转内核延迟标签但**私有 `deferredMappingCount` 不增加**（共享块不计入私有页表计数）；最后一次 IRQ1 解钉后先解绑释放再减计数，断言 `deferredMappingCount` 归 0、页表销毁与 `vpnBitmap` 释放完成、物理片按 `poolMode` 归还且 `blocksFreedCount` 不因该 `EXIT_RECLAIM` 增加。另补一个 KSE 单独退出场景：同一私有钉住块先因 KSE 退出转延迟、宿主进程随后退出，验证也不会重复 +1。
 - `test_defrag_safety_and_real_cpu_cost`：非共享页、共享页、`pinnedSlotCount > 0` 页混合时整理只搬第一类；目标页满足同 `ownerPid` 同 `slotSize` 同 `pageLifeClass`；`movedSlots` 准确、`compactCpuTicksSpent === 2*movedSlots`；由 ULT 发起同步救急时**只累加宿主 KSE 的 `kernelDebtTicks`、不修改 UCB 状态**。
-- `test_defrag_excludes_kernel_mapping`：内核 Slab 页、共享页和进程私有页混合时，整理候选只包含 `pageKind='USER_PRIVATE'` 且 `mappingScope='PROCESS'` 的页，内核页表和共享页表不被改写。
+- `test_defrag_excludes_kernel_mapping`：内核 Slab 页、共享页和进程私有页混合时，整理候选只包含 `pageKind='USER_PRIVATE'` 的页（断言代码通过 `pageKind` 过滤，类型与运行期均不读取 `SlabPageInfo.mappingScope`），内核页表和共享页表不被改写。
 - `test_kernel_shared_page_table_and_queue_transfer`（跨进程共享页表）：进程 A 把共享块经全局命名队列 `PUSH_Q` 移交、进程 B `POP_Q` 接收后，断言 `handleHolders.size === 1`、`b.refCount === 1`、`b.mappingScope === 'KERNEL_SHARED'`、句柄在 B 中按 `kernelSharedPageTable` 解析出的 `PA` 精确等于原物理槽；B 执行 `sys_free` 一次即释放该块，A 的私有 `pageTable` 全程无该共享块映射。另测跨进程 `POP` 非共享块被拒绝；再测块 `PUSH_Q` 后尚未 `POP` 期间断言 `handleHolders` 恰等于 `{'QUEUE:'+queueName}`（`size===1`），随后原生产者进程执行 `releaseProcessResources` 退出，断言该队列驻留块**未被释放、`freed===false`**，消费者随后 `POP_Q` 仍可正常取得并释放；测试收尾调用 `drainGlobalQueues` 后断言所有块释放。
 - `test_defrag_excludes_self_and_two_phase_plan`：① 同组只剩 1 个未满私有页时调用 `compact`，断言 `target.pfn !== source.pfn` 过滤生效、`movedSlots === 0` 不触发 `vpn_old !== vpn_new` 断言；② 构造源页 4 活槽但目标页空槽总数仅 2 的场景，断言跳过该源页不做半成品搬移（源页 `liveSlots` 保持 4）；③ 64B 档构造 `liveSlots=16/64`（≤50% 但 >8 槽）页验证可被源页筛选选中；④ 验证目标页不与本轮源页集合重叠。
-- `test_g3_invariants_and_byte_conservation`：G3 模式下初始化和 5000 次随机分配释放后 `verifyInvariants('fast')` 与 `verifyInvariants('deep')` 均返回空数组（走 `I1-G3` 分支不报 I2 错误），每区满足 `privateFree + owned + infrastructureFree + infrastructureInUse === quota`，且含 `g3PrivateFreeBytes` 与独立栈页指标的字节守恒式精确等于 16777216。
+- `test_g3_invariants_and_byte_conservation`：G3 模式下初始化和 5000 次随机业务分配释放 + 栈借还混合操作后 `verifyInvariants('fast')` 与 `verifyInvariants('deep')` 均返回空数组（走 `I1-G3` 分支不报 I2 错误），每区满足 `privateFree + owned + infrastructureInUse === quota` 且三集合两两互斥、`owner[pfn]` 全程不变、`infraOriginZone` 与 `infrastructureInUsePfns` 成员一一对应，全局 `FreePool.size === 0`，且字节守恒式（含 `g3PrivateFreeBytes` 项、栈字节已在 `livePayloadBytes` 内）精确等于 16777216。
 - `test_pagecache_eviction_no_stale_blockid`（防 A/B 跨模块缓存 UAF）：制造若干干净与脏页缓存，调用 A 侧 `closeAnchor` 与 B 缺片触发的 `reclaimCleanPageCache` 后，断言被回收块的 `blockId` 在 A 的 `pageCache` 索引中已不存在，随后对该 inode 页再次 `sys_read` 必然重新分配新 `blockId` 而绝不返回已 `freed` 的旧块；脏页在 `inodeOpenCount` 未归零时不被 LRU 回收。
-- `test_g3_fixed_quota_isolation`：G3 固定配额下打满快区私有片，慢区私有片全空闲也不能借用。
-- `test_stack_infrastructure_pool_not_in_business_quota`：G3 下创建和销毁大量 KSE、KLT、ULT，断言栈页进入基础设施池、业务区配额只统计业务页，释放后公共池守恒恢复。
-- `test_sysfree_permission_and_full_teardown`：验证他人非共享私有块不可释放、未持有移交句柄者释放共享块被拒（`invalidFreeCount` 增加且状态不变）；所有进程退出并调用 `drainGlobalQueues` 清空全局队列驻留块后，`FreePool.size === 4096` 且三张映射表中所有相关表均无残留映射。
+- `test_g3_fixed_quota_isolation`：G3 固定配额下打满快区**业务**私有片，慢区私有片全空闲也不能借给**快区业务申请**（慢区栈临时借用释放后仍原路回慢区，不改变慢区配额归属）。
+- `test_stack_infrastructure_pool_not_in_business_quota`：G3 下连续执行 50 轮“批量创建/销毁 KSE、KLT、ULT（借还大量栈片）”：每轮借出时记录 `infrastructureInUsePfns` 非空且 `owner[pfn]` 不变、`FreePool.size === 0`，每轮销毁并清理后断言 `infrastructureInUsePfns` 回到仅常驻守护栈基线、各区 `privateFreePfns` **恢复到本轮借前数量（无单向棘轮，业务可用 `privateFree + owned` 不随轮次递减）**、`infraOriginZone` 对应项全部复位 -1；G4 下重复同样轮次断言释放后 `FreePool.size` 恢复且无空栈页滞留 `ownedPfns`，期末 `stackPagesInInfrastructurePool` 回到基线。
+- `test_sysfree_permission_and_full_teardown`：验证他人非共享私有块不可释放、未持有移交句柄者释放共享块被拒（`invalidFreeCount` 增加且状态不变）；所有进程退出并调用 `drainGlobalQueues` 清空全局队列驻留块后，**继续推进虚拟时钟直到磁盘 I/O 队列清空、所有已到期 IRQ1 均已处理完毕、`deferredBlockIds` 为空且各句柄 `deferredMappingCount` 全为 0**，然后再断言非 G3 模式 `FreePool.size === 4096`（G3 模式断言 `Σ|privateFreePfns| === 4096` 且 `FreePool.size === 0`），且三张映射表中所有相关表均无残留映射。
 
 **C 负责（`tests/c_policy.test.ts`）**：
-- `test_alloc_request_no_life_keys`：反射检查 `KernelAllocRequest` 对象键无寿命相关字段。
+- `test_alloc_request_no_life_keys`：反射检查 `KernelAllocRequest` 对象键无寿命相关字段，也不含 `logicalTaskOrdinal`/`siteCallOrdinalInTask`/`refTick`/`plannedHoldTicks` 等隐藏计划或序号键。
 - `test_future_blindness_equivalence`：9.6 节未来盲测等价断言。
-- `test_sliding_window_phase_flip`：纯闭环样本测试（不在途注入额外超龄块，验证满 32 窗口 `overdueCap=0`）：先灌 32 个慢样本判 `SLOW`，连续注入 32 个快样本，断言满 32 后 `fastCount + slowCount === 32` 不再增长，并在第 24 个快样本左右 `pFastPermille = floor((24000+960)/40) = 624`（≥560）翻转成 `FAST`。
+- `test_logical_task_ordinal_no_collision`：验证 `(arrivalSeq=0, spawnOrdinalWithinTask=1)` 与 `(arrivalSeq=1, spawnOrdinalWithinTask=0)` 的 `logicalTaskOrdinal` 分别为 `1` 与 `1048576`（互不相等），`mixLogicalSeed` 派生的两组 `localRng` 初值序列也不相同；同批 `count` 个子线程 `spawnOrdinalWithinTask` 互不相同。
+- `test_sliding_window_phase_flip`（显式指定画像上下文 `behaviorTag = 'BT_CPU_SUSTAINED'`、使 `priorFast = 120` 与算式一致）：纯闭环样本测试（不在途注入额外超龄块，验证满 32 窗口 `overdueCap=0`）：先灌 32 个慢样本判 `SLOW`，连续注入 32 个快样本，断言满 32 后 `fastCount + slowCount === 32` 不再增长，并在第 24 个快样本处精确算得 `pFastPermille = floor((24000+960)/40) = 624`（`priorFast=120` 下 `(24*1000 + 8*120)/(32+8)`，≥560 阈值）翻转成 `FAST`（若误用默认 `BT_UNKNOWN` 的 `priorFast=333` 算出的值不同，本测试显式锁定 `BT_CPU_SUSTAINED` 防歧义）。
 - `test_overdue_transient_decay_and_no_double_count`：窗口样本少时超龄在途推高 `pSlow`；**同时存在大量 `overdueMidRaw` 与 `overdueLongRaw` 时断言 `longOverdueWeight + midOverdueWeight <= overdueCap`（共享额度不超总上限）**；当窗口样本填满到 32 时断言 `overdueCap=0`、超龄权重不再加入 `nSlow`；对 `SYS_FREE` 释放块先从 `activeInFlight` 与 `blockIndex` 删除再入 `ring`，`slowCount` 只净增一次。
-- `test_free_uses_blockindex_and_sysfree_only_samples`：`ProfileStore` 收到只含 `blockId` 的 `FREE`（事件本身不带 `allocSiteId`）时，Monitor 凭 `blockIndex` O(1) 找到对应 `contextKey` 更新滑窗；同上下文分别注入 `SYS_FREE`、`TIMER_FREE`、`EXIT_RECLAIM`、`CACHE_LRU`、`ANCHOR_CLOSE` 五种释放原因与栈块释放，断言**只有 `SYS_FREE` 和 `TIMER_FREE` 进入滑窗计数**，其它原因只清在途表不改 `windowSamples`，重复 `FREE` 同一 `blockId` 完全幂等；另测 8 个 KSE 同时阻塞 20 tick 的 `SCHED_STAT` 输入计算 `diskIoBlockedPermille <= 1000`。
-- `test_exec_context_call_return_and_pendingop`：两层嵌套 `CALL` 后逐层 `RETURN` 精确恢复 `currentFunc` 与 `returnPc`；`LOOP` 展开 10 次迭代中同一 `MALLOC` 的 `allocSiteId` 完全相同且不拼迭代号；`MALLOC` 连续失败进入 `pendingOp` 后跨 20 tick `SLEEP` 保留 `sizeBytes/saveAs/isShared`，第 1 次 + 3 次重试全败只写一次 `saveAs=0`、`oomRejectCount` 只 +1（`initialStarveCount` 恰 +4）；`nonBlock` EAGAIN 写入 `lastSyscallResult = -11` 并自动用户态 `YIELD`（不连带同组其它 UCB）。
+- `test_free_uses_blockindex_natural_free_samples`（原名 `...sysfree_only_samples` 已更正）：`ProfileStore` 收到只含 `blockId` 的 `FREE`（事件本身不带 `allocSiteId`）时，Monitor 凭 `blockIndex` O(1) 找到对应 `contextKey` 更新滑窗；同上下文分别注入 `SYS_FREE`、`TIMER_FREE`、`EXIT_RECLAIM`、`CACHE_LRU`、`ANCHOR_CLOSE` 五种释放原因与栈块释放，断言**只有 `SYS_FREE` 和 `TIMER_FREE` 进入滑窗计数**，其它原因只清在途表不改 `windowSamples`，重复 `FREE` 同一 `blockId` 完全幂等；另测 8 个 KSE 同时阻塞 20 tick 的 `SCHED_STAT` 输入计算 `diskIoBlockedPermille <= 1000`。
+- `test_timer_free_safe_release_and_var_guard`：构造世界层自然释放定时器场景：① 第 1 轮 `b0` 存入块 A1 并登记未来到期项；第 2 轮在到期前用新块 B1 覆盖 `localVars['b0']`，到期触发后断言 A1 以 `reason='TIMER_FREE'` 成功释放（`blocksFreedCount` 恰好 +1、滑窗新增 1 个样本、`invalidFreeCount` 不变），而 **`localVars.get('b0')` 仍严格等于 B1 的 `blockId`、B1 未被释放**；② 块在到期前 `PUSH_Q` 移交（持有者变 `'QUEUE:'`）或被提前 `sys_free`：定时器到期不调用失败释放、`invalidFreeCount` 不增加、不重复加滑窗样本；③ 若块处于 `dmaPinCount > 0`，`releaseNaturalByTimer` 返回 `false` 且不置 `pendingExitReclaim`、重排到 `tick+20` 后解钉成功释放。
+- `test_exec_context_call_return_and_pendingop`：两层嵌套 `CALL` 后逐层 `RETURN` 精确恢复 `currentFunc` 与 `returnPc`；`LOOP` 展开 10 次迭代中同一 `MALLOC` 的 `allocSiteId` 完全相同且不拼迭代号；`MALLOC` 连续失败进入 `pendingOp` 后跨 20 tick `SLEEP` 保留 `sizeBytes/saveAs/isShared`，第 1 次 + 3 次重试全败只写一次 `saveAs=0`、`oomRejectCount` 只 +1（`initialStarveCount` 恰 +4）；`nonBlock` EAGAIN 写入 `lastSyscallResult = -11` 并自动用户态 `YIELD`（不连带同组其它 UCB）；另断言未展开函数内 `siteTag` 严格等于 `'N'+原始下标`、`LOOP` 副本共享同一 `siteTag`，且 `templates.ts` 导出的 5 个 `SITE_*` 常量均非空、互不相同、前缀分别等于各自固定 `currentFunc + '@'` 并在实际运行中观测到完全相等的 `allocSiteId`。
 - `test_a1_disables_all_online_evidence`：`enable_online_profile = false` 时无论喂多少历史释放样本或制造多少 `>2000` tick 超龄在途块，`estimate.effectiveSamples === 0`，相同 `behaviorTag` 下推断输出与冷启动完全一致；并验证 S6 三相位实测 `behaviorTag` 保持恒定（外层的 syscall 构成恒定前提成立），从而 S6 全程不翻转。
 - `test_disk_vs_net_block_separation` 与 `test_context_key_stable_across_behavior_tag`：按原规格通过（disk/net 分离与 `contextKey` 不拼 `behaviorTag`）。
 
@@ -2084,7 +2168,7 @@ services:
 - `test_s2_g1_page_actually_mixes_lifetimes`（防 `ownerPid` 纯度杀死实验核心）：跑 S2 在 G1/G2 下，断言确实出现**同时装有 `SITE_S2_SLOW` 和 `SITE_S2_FAST` 存活块的非共享私有页**，且后续观察到慢块仍活、快块已释放导致该页滞留；在 G6 下断言同站点优先且跨站点满时全局混填（G6 页 `owner[pfn] === -2`）；跑 S4 断言前 1500 tick 内**按历史页面快照（非仅看 1500 时刻终态）确实存在过**同时含 `SITE_S4_FAST` 与 `SITE_S4_SLOW` 存活块的 `UNKNOWN` 中性页（初期真混住成立）。
 - `test_g6_independent_policy_not_degenerated_to_bf`：构造两个不同 `allocSiteId` 的未满页（一站点多空、一站点少空）：当请求来自站点 A 且 A 页剩余空槽**多于**另一站点页时，G6 仍优先选站点 A 页（证明 G6 第一键没被 `UNKNOWN` 关掉退化成 G2）；把 A 站页填满后，下一同站点请求跨站点混填进另一站点页。
 - `test_scenarios_all_groups_matrix`：S1~S6 与 H-S1/H-S2 在 G1/G2/G3/G6/G4 下全部跑完无异常。
-- `test_s4_s6_fixed_arrival_rate`：记录 S4、S6 每 20 tick 的申请批次数，快慢持有期改变时批次数仍严格一致；自然到期表只改变在途块数量和释放 tick。
+- `test_s4_s6_fixed_arrival_rate`：在 G1、G3、G4、A1、G5 各跑 S4 与 S6，断言世界层 `BatchArrivalPlan` 每个批次的**首次发起 tick 严格等于 `emitTick`**（S4 恒有 `(t - 600) % 20 === 0` 且 `600 <= t <= 19980`、共 970 轮每轮快 4 慢 2；S6 恒有 `t % 20 === 0` 且 `t <= 19980`、共 1000 轮每轮 4 块），相邻 `emitTick` 间隔严格为 20 tick，**不因持有期改变、CPU 抢占或 OOM 重试而偏移**；每块自然释放到期 tick 精确等于 `实际 allocTick + plannedHoldTicks`（在持有期内未提前被其它原因释放时，`freeTick - allocTick === plannedHoldTicks`），且同一条目在 G5 桥查到的 `computePlannedHoldTicks` 与自然定时器使用的值完全一致。
 - `test_determinism_multi_instance_and_parallel_order`：同种子重复跑、1x/5x 步长跑、双实例交替跑指纹一致；模拟 worker 乱序完成后排序生成 CSV 与顺序生成逐字节一致。
 - `test_boundary_script_ast`：直接 `import { checkBoundaries } from '../scripts/check_boundaries.mjs'` 调用返回 `string[]` 的纯函数（**断言不会调用 `process.exit` 杀死测试进程**），在临时目录构造 fixture 分别验证：① 注释与普通字符串里含 `Math.random()`/`workloadHintForScenario` 不报错；② 正则字面量 `/[/*]/` 后接真实 `Math.random()` 必须被抓出（AST 不受正则内容欺骗）；③ 策略文件中 `import '../kernel'`、`export * from '../process'`、动态 `import('../memory/pool')`、`require('../kernel')`、`obj['workloadHintForScenario']` 全部被抓；④ 写 `as any` 或 `: any` 被抓；⑤ `src/world/templates.ts` 里写 `Date.now()` 被抓出。
 
@@ -2101,7 +2185,7 @@ services:
 | **P4** | **40s**（1:55） | 机制①：不告知寿命，OS 如何学会寿命？ | 系统调用与 I/O 阻塞观测 → `contextKey`（`ownerKindTag` 与 `allocSiteId` 拼接）；**32 样本环形滑窗遗忘** + **在途超龄窗口成熟度退避**（满窗退为 0，防老慢块压制新样本）+ 弱先验 `ALPHA=8`；放 **S6 相位切换实测曲线**（业务相位虚线、标签翻转线、在途老慢块排空下降线），一句话解释排空滞后物理必然性 | C |
 | **P5** | **35s**（2:30） | 机制②：零预留寿命区、主观选区聚簇与合并腾空 | 快/普通/慢三区（K=2/3/5 可配）只归非空页、空即解绑还池；选页只在本寿命区同 `pageLifeClass` 页中聚簇（不跨寿命混填）；公共池缺片时按需 LRU + 非共享未钉住半满页合并腾空，**每搬 1 槽真实扣 2 tick `kernelDebtTicks` 内核预算** | C |
 | **P6** | **25s**（2:55） | 数据正确性与实验诚实保障 | 三块短卡片：① 槽位搬移走**内核句柄间接寻址**，更新块 `vaddr` 且同步解绑/增减 `PTE.refCount`，共享页用全局共享页表、DMA 计数钉页不搬；② 负载参数 D5 commit hash 冻结 + H-S1/H-S2 留出集；③ `check_boundaries` 硬隔离防偷看未来（跨机指纹一致截图） | B |
-| **P7** | **130s（2分10秒）**（5:05） | **现场实操演示（桌面软件 `.exe` 独立窗口）** | 动线精确卡 130 秒：**① 0~25s** S1 全景：份额伸缩、4 核与五形态线程动态图；**② 25~55s** 视图二一键 I/O 阻塞：KLT 单阻塞 vs ULT 整组连带现场切换；**③ 55~90s** S2 对比：切 `G1`（灰蓝全局池、同进程快慢混页）与 `G4`（三色寿命区纯度、页片整批腾空），主看 **`meanStrandedBytes`、半满滞留比例与整片归还速率曲线**（准入率面板仅作陪衬并口播一句“两边准入率都接近 100%，G4 不是靠少放块赢的”；准入率/OOM 剧烈分叉留给 P9 的 S5）；**④ 90~130s** S4 现场实时看快调用点百级 tick 内学习翻转 + S6 用 **`⏩预跑快进到 tick`** 预跑至 `4950` 或 `7350` 后实时看相位切换翻转曲线（若预跑后仍未到翻转点，切预跑曲线图或 90 秒预录视频对应段保底） | **D 操作并讲解**（固定 D 自讲，保证 B 正讲口播稳定为 P6/P8/P9 共 90s） |
+| **P7** | **130s（2分10秒）**（5:05） | **现场实操演示（桌面软件 `.exe` 独立窗口）** | 动线精确卡 130 秒：**① 0~25s** S1 全景：份额伸缩、4 核与五形态线程动态图；**② 25~55s** 视图二一键 I/O 阻塞：KLT 单阻塞 vs ULT 整组连带现场切换；**③ 55~90s** S2 对比：切 `G1`（灰蓝全局池、同进程快慢混页）与 `G4`（三色寿命区纯度、页片整批腾空），主看 **`meanStrandedBytes`、半满滞留比例与整片归还速率曲线**（准入率面板仅作陪衬并口播一句“两边准入率都接近 100%，G4 不是靠少放块赢的”；准入率/OOM 剧烈分叉留给 P9 的 S5）；**④ 90~130s** S4 现场实时看快调用点百级 tick 内学习翻转 + S6 用 **`⏩预跑快进到 tick`** 预跑至首轮实测翻转点前的配置目标 **`max(5000, t_stable - 150)`**（未出首轮数据前默认 `7900`；`4950` 仅作切相瞬间对照点）后切倍速实时看相位翻转曲线（若预跑后仍未到翻转点，立即切预跑曲线图或 90 秒预录视频对应段保底） | **D 操作并讲解**（固定 D 自讲，保证 B 正讲口播稳定为 P6/P8/P9 共 90s） |
 | **P8** | **25s**（5:30） | 实验设计：双因果链与分层归因配对 | 一张简图两条链：**容量线** `G4 vs G3`（只差固定配额 vs 零预留共享）；**寿命线**单开关看 `G4 vs A1..A5`（严格单开关消融），组合归因看 **A5（关整理）vs G1/G2**（双方都不整理，排除整理混杂验证寿命策略组合）、**G4 vs G6**（寿命分区与学习组合对纯站点聚簇组合的差异）；主矩阵已补 S4 基线，默认砍单后精确 **2310 局**、30 种子 | B |
 | **P9** | **40s**（6:10） | 核心实验结果：准入吞吐配对下的两条因果链（真实数据） | 左半页容量线：S5 下 G4 vs G3 的准入率 + 释放吞吐 `blocksFreedCount` + 最终 `oomRejectCount`；右半页寿命线：S2 下 A5 vs G1/G2 与 G4 的 `meanStrandedBytes`、`strandedByteTicksPerFreedBlock`（步长无关）与整片归还率（配对展示准入率）；下方附 **H-S1/H-S2 留出集结果小表**（如实报告成立或边界） | B |
 | **P10** | **10s**（6:20，弹性可跳） | 消融、K 敏感性与区域数折中 | 只放一张浓缩小多图：A1（关在线学习含超龄在 S6 不翻转）、K=2/3/5 折中曲线各指一下；口播固定一句话：“消融和 K 值实验进一步支持上述机制解释，详见备查附录” | D |
@@ -2149,7 +2233,7 @@ services:
 > **A**：一是寿命推断本身是概率区间，分 3 个粗档对预测误差容错高，档太细边界误差会让大量块进错区；二是每个区都有各自没释放完的“半满尾货页”，区越多尾货份数越多。更细的匹配需求由**区内的页片上下文聚簇与 `pageLifeClass` 档位**承接，不再多切寿命大区。而且我们没只靠嘴说，专门做了 `K=2、K=3、K=5` 的敏感性对比实验并在留出场景验证折中效果，报告里用实测数据说话。
 
 **Q7：你们怎么保证 G4 碎片低不是因为 G3 把申请都 OOM 拒掉、放进来的块少所以“少干活显得干净”？**
-> **A**：我们专门防了这个准入偏差。报告里所有碎片指标都和**申请准入率、最终 OOM 拒绝次数 `oomRejectCount`、正常释放块数 `blocksFreedCount`**成对展示（`blocksFreedCount` 只计用户 `sys_free` 成功释放，跨线程移交不重复计、内核退出回收不计，定义完全确定），并同时列出**`meanStrandedBytes`（时间平均滞留字节数）**与**`strandedByteTicksPerFreedBlock`（单位正常释放块的滞留字节时间积分）**——后者乘回采样步长 16 使量纲不随采样间隔漂移（它与均值排序不一定单调一致，所以两个一起报）。此外寿命线我们用 **A5（G4 关整理）对 G1/G2**（双方都关整理）对比，排除了“G4 多开整理”的混杂因素；严格单开关归因则由 `G4 vs A1..A5` 和 `G4 vs G3` 承担。同时在 G3 对照里，G3 和 G4 的寿命推断、聚簇与腾空代码完全一样，**唯一差别就是私有固定片池 vs 零预留共享池**。此外我们设了从不参与调参的留出场景 H-S1/H-S2，负载参数在 D5 固定 commit 哈希冻结，不靠临时改场景比例刷指标。
+> **A**：我们专门防了这个准入偏差。报告里所有碎片指标都和**申请准入率、最终 OOM 拒绝次数 `oomRejectCount`、正常释放块数 `blocksFreedCount`**成对展示（`blocksFreedCount` 只计用户 `sys_free` 与世界层 `TIMER_FREE` 成功释放，跨线程移交不重复计、内核退出回收不计，定义完全确定），并同时列出**`meanStrandedBytes`（时间平均滞留字节数）**与**`strandedByteTicksPerFreedBlock`（单位正常释放块的滞留字节时间积分）**——后者乘回采样步长 16 使量纲不随采样间隔漂移（它与均值排序不一定单调一致，所以两个一起报）。此外寿命线我们用 **A5（G4 关整理）对 G1/G2**（双方都关整理）对比，排除了“G4 多开整理”的混杂因素；严格单开关归因则由 `G4 vs A1..A5` 和 `G4 vs G3` 承担。同时在 G3 对照里，G3 和 G4 的寿命推断、聚簇与腾空代码完全一样，**唯一差别就是私有固定片池 vs 零预留共享池**。此外我们设了从不参与调参的留出场景 H-S1/H-S2，负载参数在 D5 固定 commit 哈希冻结，不靠临时改场景比例刷指标。
 
 **Q8：你们说的“进程/线程全形态”具体做了哪些？怎么证明不是贴标签？**
 > **A**：实现模型做了五种：内核线程 KTHREAD（含刷盘 `kflushd`、回收整理 `kreclaimd`，无用户栈）、内核级 KLT（1:1，每个有 16KB 内核栈**和独立 8KB 用户栈**）、用户级 ULT（M:1，各 UCB 有 8KB 用户栈但共享唯一宿主 16KB 内核栈）、轻量级 LWP（M:N 静态映射，N 个 LWP 载体配内核栈，UCB 持有各自用户栈，对比 N=2 与 N=4 的栈开销与部分连带阻塞权衡）、协程 Fiber（主动 yield，共享载体栈不占独立物理栈块）。负载谱系覆盖重 I/O（细分磁盘重 I/O 与网络长等会话两类）、CPU 计算密集、交互、批处理、常驻和实时。真实内存开销上：16 个 KLT 总栈占 **64 片内核栈 + 32 片用户栈 = 96 片**，而 M:1 ULT 只占 **4 片内核栈 + 32 片用户栈 = 36 片**（约省 62% 栈片，但换来整组连带阻塞）；我们有一键现场对比按钮和独立单测断言。
