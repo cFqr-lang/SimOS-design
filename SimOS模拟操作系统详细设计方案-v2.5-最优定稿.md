@@ -1427,13 +1427,15 @@ export interface LoadedInstr {
 
 | 层 | 选型与版本建议 | 说明 |
 | --- | --- | --- |
-| 语言 | TypeScript `~5.6`（`strict: true`） | 强类型契约锁死 A/B/C/D 协作边界 |
-| 前端构建 | Vite `^5.4`（`base: './'`，根目录 `index.html`） | 输出 `dist/` 供 Electron 加载；根目录 `index.html` 是 Vite 默认入口位置，不要放进 `src/` |
-| 桌面应用外壳 | **Electron** `^33.0` | 原生窗口、图标、菜单、本地文件访问；内置 Chromium 与 Node 20 运行时，目标电脑无需装 Node |
-| 安装包打包 | **electron-builder** `^25.1` + 本地 `afterPack` ad-hoc 签名钩子 | Windows `portable` + `nsis`；macOS `dmg` + `zip`（打包前对 `.app` 做 ad-hoc 签名） |
+| 语言 | TypeScript `~5.9`（锁 `5.9.3`，`strict: true`） | 强类型契约锁死 A/B/C/D 协作边界；保留 `ts.createSourceFile` 经典 JS AST 接口（严禁升 `typescript@latest` 的 7.x，其主入口已改，会破坏 AST 脚本） |
+| 前端构建 | Vite `^8.4`（锁 `^8.4.6`，`base: './'`，根目录 `index.html`） | 输出 `dist/` 供 Electron 加载；根目录 `index.html` 是 Vite 默认入口位置，不要放进 `src/` |
+| 桌面应用外壳 | **Electron** `^45.8`（锁 `^45.8.2`） | 原生窗口、图标、菜单、本地文件访问；内置现代 Chromium 与 Node 运行时，目标电脑无需装 Node |
+| 安装包打包 | **electron-builder** `^26.18`（锁 `^26.18.1`）+ 本地 `afterPack` ad-hoc 签名钩子 | Windows `portable` + `nsis`；macOS `dmg` + `zip`（打包前对 `.app` 做 ad-hoc 签名） |
 | 开发联调 | Node 脚本 `scripts/dev-electron.mjs`（spawn Vite + Electron） | 跨 Win/Mac 无需额外环境变量包 |
-| 画布/测试/跑批 | 原生 Canvas 2D + DOM + CSS；Vitest `^2.1`；`tsx` `^4.19`；Node `worker_threads` | 纯 TS 引擎同源无头并行跑批 |
-| Node 与容器 | Node.js 20 LTS；Docker `node:20-alpine`（无头实验）与 `nginx:alpine`（辅助预览） | 配 `.dockerignore` 防宿主机依赖污染 |
+| 画布/测试/跑批 | 原生 Canvas 2D + DOM + CSS；Vitest `^5.1`（锁 `^5.1.2`，官方配对兼容 Vite 8）；`tsx` `^4.23`（锁 `^4.23.16`）；Node `worker_threads` | 纯 TS 引擎同源无头并行跑批 |
+| Node 与容器 | **Node.js 24 LTS**（`engines.node >=24.0.0`，`@types/node ^24`）；Docker `node:24-alpine`（无头实验与网页构建）与 `nginx:alpine`（辅助预览） | 配 `.dockerignore` 防宿主机依赖污染 |
+
+**2026-12-27 选型版本刷新与已实测结论（锁定进 `package-lock.json`）**：早期选型表停留在 2024 年版本区间（Electron 33 / Vite 5 / Vitest 2 / Node 20 均已于 2026 年进入旧版或 EOL），现统一刷新为 Node 24 LTS 现代维护组合，精确锁定版本为：`electron 45.8.2`、`electron-builder 26.18.1`、`vite 8.4.6`、`vitest 5.1.2`、`typescript 5.9.3`、`tsx 4.23.16`、`@types/node 24.19.5`。以上版本已在 Node `v24.14.1` + npm `11.21.3` 下实测完整 `npm ci`、`ts.createSourceFile` AST 解析、`vitest run` 通过、esbuild 转换可用，且 `electron-builder.yml` 通过 electron-builder 26 官方 `scheme.json` 校验。**Electron 45 二进制安装新机制（团队周知）**：Electron 45 的 npm 包**取消了 postinstall 自动下载二进制**，`npm ci` 后 `node_modules/electron/dist` 默认尚无二进制属正常现象；首次运行 `electron:dev`（内部 `require('electron')`）时会由 `electron/index.js` **自动按需下载并写入 `dist`**，也可在 `npm ci` 后先执行一次 `npx install-electron` 预热（配 `ELECTRON_MIRROR` 环境变量或用户级镜像加速；实测按需下载在镜像源下约十余秒完成）。electron-builder 26 的 `pack:win` 仍由其内置机制拉取打包所需 Electron dist。**npm 11 `allowScripts` 提示**：npm 11.21 安装时可能提示 `esbuild`/`electron-winstaller` 的脚本未列入 `allowScripts`——实测 esbuild 通过可选依赖平台二进制（`@esbuild/win32-x64`）正常工作，无需为此全局放开不明脚本权限；如本地确需放行，按提示用 `npm install-scripts approve esbuild` 显式批准并在方案记录。
 
 ### 9.2 工程目录树与文件级所有权（软冻结调整后的正式版）
 
@@ -2081,7 +2083,7 @@ npm run exp -- --seeds 3
 - **本地 Windows 打包**：PowerShell 运行 `npm run pack:win` → `release/` 下产出便携 `SimOS-Portable-1.0.0.exe` 和 `SimOS-Setup-1.0.0.exe`。
 - **本地 macOS 打包**：在 Mac 上运行 `npm run pack:mac`（建议命令行设置 `CSC_IDENTITY_AUTO_DISCOVERY=false` 防止误找证书）。因为 `electron-builder.yml` 配置了 `afterPack: scripts/afterPack.cjs` 且 `mac.identity: null`，electron-builder 会在**生成 `.dmg` 和 `.zip` 之前**自动调用 `afterPack.cjs` 对 `context.appOutDir` 下真实存在的 `SimOS.app` 执行 `codesign --force --deep --sign -`——**Intel（输出在 `release/mac/`）与 Apple Silicon（`release/mac-arm64/`）两个架构都会自动被签，且签完才封装 dmg/zip**，不再存在“签裸目录漏签压缩包”或通配符漏掉 x64 的问题。无需在打包完后再手动二次签名。
 - **云端自动打包 `.github/workflows/release.yml`（推荐，D 在 D3 前配好）**：
-  - `strategy.matrix.os: [windows-latest, macos-latest]`，Node 20，`npm ci` 后分别执行 `npm run pack:win` / `npm run pack:mac`；
+  - `strategy.matrix.os: [windows-latest, macos-latest]`，`actions/setup-node@v4` 指定 `node-version: '24'`，`npm ci` 后（CI 如需桌面开发模式才另加 `npx install-electron`，打包由 electron-builder 自取二进制）分别执行 `npm run pack:win` / `npm run pack:mac`； 后分别执行 `npm run pack:win` / `npm run pack:mac`；
   - macOS 构建步骤显式加 `env: { CSC_IDENTITY_AUTO_DISCOVERY: 'false' }`（配合 `mac.identity: null` 与 `afterPack` 保证 runner 无开发者证书也能稳定 ad-hoc 签名通过）；
   - 用 `actions/upload-artifact@v4` 上传 `release/*.exe`、`release/*.dmg`、`release/*.zip`；打 tag `v1.0.0` 时同步发布到 GitHub Releases。
 - **Mac 首次打开说明（写进交付 txt）**：终端执行 `xattr -cr /Applications/SimOS.app`（或在访达中右键“打开”并点确认），必要时重新执行一次 `codesign --force --deep --sign - /Applications/SimOS.app`。
@@ -2102,7 +2104,7 @@ results
 
 `Dockerfile.experiments`：
 ```dockerfile
-FROM node:20-alpine
+FROM node:24-alpine
 WORKDIR /work
 COPY package.json package-lock.json ./
 RUN npm ci
@@ -2117,7 +2119,7 @@ CMD ["npx", "tsx", "tools/run_experiments.ts", "--seeds", "3"]
 
 `Dockerfile.web`：
 ```dockerfile
-FROM node:20-alpine AS builder
+FROM node:24-alpine AS builder
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
