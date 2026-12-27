@@ -1,0 +1,31 @@
+{
+  "name": "simos",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SimOS 可视化交互式操作系统仿真软件（Electron + TypeScript）",
+  "main": "electron/main.cjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check:boundary": "node scripts/check_boundaries.mjs",
+    "exp": "tsx tools/run_experiments.ts",
+    "electron:dev": "node scripts/dev-electron.mjs",
+    "pack:win": "npm run build && electron-builder --win",
+    "pack:mac": "npm run build && electron-builder --mac",
+    "verify": "npm run check:boundary && npm run typecheck && npm run test && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "electron": "^33.0.0",
+    "electron-builder": "^25.1.8",
+    "tsx": "^4.19.0",
+    "typescript": "~5.6.3",
+    "vite": "^5.4.11",
+    "vitest": "^2.1.8"
+  }
+}
