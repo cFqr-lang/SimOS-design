@@ -55,3 +55,6 @@ Thumbs.db
 # 本地实验输出
 **/reports/generated/
 **/experiments/output/
+
+# 本地评审记录（仅本地保留，不提交远程）
+SimOS-*审查评判与整改记录.md
