@@ -1,0 +1,18 @@
+# 编译产物
+*.o
+*.obj
+*.exe
+*.out
+*.dll
+*.so
+build/
+bin/
+obj/
+
+# IDE 与系统文件
+.vs/
+.vscode/
+.idea/
+__pycache__/
+Thumbs.db
+.DS_Store
