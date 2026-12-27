@@ -21,7 +21,7 @@
 - 原生 Canvas 2D 与 HTML/CSS
 - 纯 TypeScript 内核，禁止依赖 DOM
 - Vitest
-- Node.js 20 批处理运行器与 worker 池
+- Node.js 24 批处理运行器与 worker 池
 - electron-builder
 
 成员目录中的代码完成后，通过公共接口合并到本目录的集成入口。`electron/` 只通过 preload 暴露受限能力，渲染进程不直接访问 Node API。

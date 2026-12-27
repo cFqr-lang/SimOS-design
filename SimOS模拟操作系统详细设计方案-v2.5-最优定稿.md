@@ -3,7 +3,7 @@
 > 版本：v2.5.5（types.ts 契约冻结候选版：队列公开接口与 BlockRecord.channel、Oracle 序号查询回调带参且作第 4 参注入、MemoryDeps.emitMonitorEvent 单路事件分发与 QUEUE_TRANSFER、IMemoryManager DMA 钉页/IRQ1 解钉与宏 OOM 计数入口、ExecHost/KernelOptions 强类型补齐）
 > 核心定位：基于 Electron 的跨平台桌面仿真软件（不是玩的游戏、不设关卡，“类似游戏”仅指实时动态沙盘的视觉与交互观感）
 > 核心机制：① 进程/线程全形态完整模拟（KTHREAD、KLT、ULT、LWP、Fiber 与重 I/O 等负载谱系）；② 对向共享双栈计数模型的片池化推广——零预留共享页片池（快=短寿、普通=中寿、慢=长寿，K 可配，空区严格 0 片）；③ 不自报寿命的内核观测 + 32 滑窗在线学习 + 主观寿命选区与上下文聚簇 + 非共享半满页合并腾空。
-> 团队约束：4 人，高强度使用 AI 工具，0 人工手写代码；换电脑部署也能直接使用
+> 团队约束：4 人分工协作，统一模块契约与代码规范；换电脑部署也能直接使用
 > 实际工期与答辩硬约束（按学院节点倒排）：12/27 启动，有效开发窗口 **12/27–1/3 共 8 天**（元旦假期攻坚），**1/4 完成代码硬冻结、报告定稿打印与彩排**，**1/5 上午考试、1/5 下午评优预验收（交全部代码与打印版报告）、1/6 上午正式答辩**；正式陈述严格小于 8 分钟（本方案按 **≤6 分 40 秒** 设计与彩排）。注：具体秒数与节点条款在开工前对照《指导说明书》原件复核一次。
 > 运行平台：Windows 10/11（便携单文件 `.exe` / 安装版 `.exe`）、macOS（`.app` / `.dmg`）以及 Docker 辅助运行环境
 > 文档语言与代码注释：全部使用中文
@@ -40,7 +40,7 @@
 8. 实验矩阵、统计指标与可复现性验证
 9. 技术栈、工程目录、接口契约与“防偷看未来”硬隔离
 10. 桌面软件打包与跨平台/Docker 部署、验收标准操作手册（SOP）
-11. 4 人压缩工期排期（12/27–1/6 真实日历倒排）、每日门禁与 AI 协作规范（0 人工手写代码）
+11. 4 人压缩工期排期（12/27–1/6 真实日历倒排）、每日门禁与模块开发规范
 12. 测试计划、答辩 PPT 结构与导师高频追问应答（Q&A）
 13. 风险清单与砍单保核心优先级
 
@@ -2164,7 +2164,7 @@ services:
 - [ ] 点击“帮助 → 跨机一致性自检”，弹出进度条平滑推进**窗口不冻结**（200 tick 让出一次主线程），最终在另一台干净 Windows `.exe` 和本机 Node `--selfcheck` 上显示的 3 行指纹字符串**完全相同**（若 Mac 包已出且验证可用，再加上 Mac `.app` 三方一致）。
 - [ ] （加分项）Docker 辅助命令 `docker compose run --rm experiments` 正常输出 CSV，`docker compose up -d web` 预览页正常打开。
 
-## 11. 4 人压缩工期排期（12/27–1/6 真实日历倒排）、每日门禁与 AI 协作规范（0 人工手写代码）
+## 11. 4 人压缩工期排期（12/27–1/6 真实日历倒排）、每日门禁与模块开发规范
 
 ### 11.1 四人角色重心与减负后的文件责任（解决 A、D 超载问题）
 
@@ -2194,9 +2194,9 @@ services:
 
 > **D1 当晚启动现实说明（重要）**：D1（12/27）正式开工时已是晚间，小时级时间预算有限。**今晚执行顺序严格为：先配好本机用户级镜像（或 `ELECTRON_MIRROR` 环境变量）再跑通 `npm ci`（不提交根 `.npmrc`，避免 Electron 二进制下载卡死）→ 用约 1~2 小时最小闭环核对后优先写全 `types.ts`（合并 3.2.4/4.6/9.4 全部字段含 `callFrames`/`pendingOp`/`pageKind`/`SEM_WAIT`，严禁仓促漏字段）并打通 `npm run verify`（smoke）完成软冻结 → 再跑空壳 `npm run pack:win`；若当晚 `types.ts` 收尾较晚，空壳打包双击验收最迟顺延到 12/28 上午第一件事补做（不得为此压缩 D2 解释器联调）。**
 
-### 11.3 AI 协作铁律（0 人工手写代码保障）
+### 11.3 模块开发规范与提交门禁
 
-给 AI 派活的固定提示词前缀模板：
+统一代码约束与开发提示词模板（人工编码与开发辅助工具均须遵守）：
 
 ```text
 你是 SimOS 桌面仿真软件项目的模块工程师（Electron + TypeScript）。
@@ -2204,7 +2204,7 @@ services:
 1. 只允许修改这些文件：<列出本次授权文件路径>。不要改 src/core/types.ts、package.json 或其它未列文件。
    若发现 types.ts 缺少信息，只能向负责人 A 提议新增【可选字段】或新类型（D1–D4 软冻结期），禁止改已有字段名/类型/删字段。
 2. 共享类型一律 import 自 src/core/types.ts，注释和界面文案全部中文。严禁写 any / as any / @ts-ignore（AST 脚本直接报错）。策略层 import 只能用 './' 同目录、'../types' 和 '../prng'。owner 数组是 Int16Array 整数编码（0..K-1 区索引、-1 FreePool、-2 全局混放占用），绝不与字符串 ZoneId 直接比较。私有块释放遵循同进程共享堆（ownerPid 匹配即可），已 freed 块内部清理幂等跳过、外部 sys_free 计 invalidFreeCount；寿命滑窗只学 SYS_FREE 和 TIMER_FREE 两类自然释放样本（EXIT_RECLAIM/CACHE_LRU/ANCHOR_CLOSE 只清在途表不进滑窗），栈与内核缓存不进学习窗口。自然到期释放必须走 releaseNaturalByTimer（校验持有者标签）且仅当 localVars.get(varName)===blockId 才清变量。页缓存索引表归 A 所有，释放必须先由 A 删索引再调 kernelFreeInternal，B 缺片只能调注入的 reclaimCleanPageCache 回调。B 向 Monitor 上报事件只能调 MemoryDeps.emitMonitorEvent（MonitorEvent 含 QUEUE_TRANSFER 分支），FIFO 队列与 handleHolders 变更归 B，外部只调 memory.pushQueue / popQueueForReceiver；A 的 devices 钉页与 IRQ1 解钉只调 memory.pinBufferForDma / completeDmaIo；oomRejectCount 只由 memory.recordMacroOomReject 累加（解释器经 host.reportMacroOomReject）；解释器只依赖 types.ts 中的 ExecHost 接口。
-3. 内存底座铁律（G4 主方案）：区名下不允许私囤全空页片——任何 Slab 页 liveSlots 归 0 必须调用 recycleIfPageEmpty 先从映射表删除 vpn 的 PTE、反向表项并归还 vpn 位图，再按 poolMode 归还片源（G4/A* 回公共 FreePool 并满足 FreePool.size + Σ ownedPfns.size === 4096；G3 固定配额模式豁免 I2、Slab 回 privateFreePfns，满足 |privateFreePfns|+|ownedPfns|+|infrastructureInUsePfns|===quota_z 且 FreePool.size===0，严禁出现 infrastructureFreePfns；基础设施栈是 Frame-Group 走 recycleFrameGroupBlock，G3 借自 privateFreePfns 就按 infraOriginZone 原池归还、绝不进公共 FreePool，业务空闲片绝不跨区用于业务分配；G1/G2/G6 全局混放模式占用片标 owner=-2 且空即解绑归还 FreePool）。deferredMappingCount 只存于 ProcessPageTableHandle，freeBlockInternal 先查 b.freed 再查 b.pendingExitReclaim 幂等返回，转延迟立即移出 privateBlocks 且只对 mappingScope==='PROCESS' 加计数。句柄与 DMA 铁律：所有未释放块 handleHolders.size === refCount === 1（队列驻留时持有者标签为 'QUEUE:'+queueName，退出但 DMA 未完的延迟回收标签为 'KERNEL:DEFERRED_RECLAIM'，内核页缓存/Socket 缓冲锚点标签固定为 'KERNEL:ANCHOR'——绝不挂在进程/线程标签下），KSE/UCB/进程退出清扫 holderBlocks 只处理 isBusinessUserBlock（!isKernelOwned && !isKernelStack && 不在 stackBlockIds），sys_free 与 PUSH_Q 拒绝内核块/栈块，sys_free 与 PUSH_Q 遇到 dmaPinCount>0 的块累加 busyFreeCount，IRQ1 解钉后才对 pendingExitReclaim 块执行回收。非共享私有页严格同 ownerPid；所有 isShared 块映射进 kernelSharedPageTable，共享块句柄移交 BlockRecord.refCount 恒等于 handleHolders.size。页表项 PTE 只含 {vpn, pfn, refCount, zoneTag}，严禁加 byteOffsetInPage；物理地址只按 PTE[vpn].pfn*4096 + (vaddr % 4096) 算，defrag 改 vaddr 必须同步改 vpnBase 与新旧 PTE.refCount。
+3. 内存底座铁律（G4 主方案）：区名下不允许私囤全空页片——任何 Slab 页 liveSlots 归 0 必须调用 recycleIfPageEmpty 先从映射表删除 vpn 的 PTE、反向表项并归还 vpn 位图，再按 poolMode 归还片源（G4/A* 回公共 FreePool 并满足 FreePool.size + Σ ownedPfns.size === 4096；G3 固定配额模式豁免 I2、Slab 回 privateFreePfns，满足 |privateFreePfns|+|ownedPfns|+|infrastructureInUsePfns|===quota_z 且 FreePool.size===0，严禁出现 infrastructureFreePfns；基础设施栈是 Frame-Group 走 recycleFrameGroupBlock，G3 借自 privateFreePfns 就按 infraOriginZone 原池归还、绝不进公共 FreePool，业务空闲片绝不跨区用于业务分配；G1/G2/G6 全局混放模式占用片标 owner=-2 且空即解绑归还 FreePool）。deferredMappingCount 只存于 ProcessPageTableHandle，freeBlockInternal 先查 b.freed 再查 b.pendingExitReclaim 幂等返回，转延迟立即移出 privateBlocks 且只对 mappingScope==='PROCESS' 加计数。句柄与 DMA 铁律：所有未释放块 handleHolders.size === refCount === 1（队列驻留时持有者标签为 'QUEUE:'+queueName，退出但 DMA 未完的延迟回收标签为 'KERNEL:DEFERRED_RECLAIM'，内核页缓存/Socket 缓冲锚点标签固定为 'KERNEL:ANCHOR'——绝不挂在进程/线程标签下），KSE/UCB/进程退出清扫 holderBlocks 只处理 isBusinessUserBlock（即 b.channel === 'BUSINESS'），sys_free 与 PUSH_Q 拒绝内核块/栈块，sys_free 与 PUSH_Q 遇到 dmaPinCount>0 的块累加 busyFreeCount，IRQ1 解钉后才对 pendingExitReclaim 块执行回收。非共享私有页严格同 ownerPid；所有 isShared 块映射进 kernelSharedPageTable，共享块句柄移交 BlockRecord.refCount 恒等于 handleHolders.size。页表项 PTE 只含 {vpn, pfn, refCount, zoneTag}，严禁加 byteOffsetInPage；物理地址只按 PTE[vpn].pfn*4096 + (vaddr % 4096) 算，defrag 改 vaddr 必须同步改 vpnBase 与新旧 PTE.refCount。
 4. 如果改 src/core/policy/：禁止 import 非白名单模块（不许 import ../kernel、../process、../memory 或 world），禁止在代码逻辑里出现未来寿命字段或场景提示字段，禁止 Math.random/Date.now/performance.now（用 ../prng）。
 5. 完成后自己在终端逐行运行（PowerShell 交互行不要用 &&，请换行执行）：
    npm run typecheck
