@@ -187,6 +187,15 @@ export class MemoryManager implements IMemoryManager {
    * 拨动游标：Next Fit 下轮扫描到它时若兼容自然可以选中，符合该算法的状态定义。
    */
   private nextFitCursor = 0;
+  /**
+   * Quick Fit 的尺寸桶热页栈：slotSize -> PFN 数组（旧 → 新）。
+   *
+   * 新开的 Slab 页或刚有槽位释放而重新出现空槽的页会被移到栈顶；QF 分配时优先
+   * 复用栈顶仍兼容的页。这样 C3_QF 与每次从最小 PFN 扫描的 G1_FF 具有可观测的
+   * 不同放置结果，不再只是同一个精确尺寸桶的别名。满载/回收/不兼容的 PFN 由
+   * 选页函数和统一的移除原语惰性清理，栈规模最多等于同尺寸档页面数。
+   */
+  private readonly quickFitRecentPfns = new Map<number, number[]>();
   // K 寿命区数量配置（2/3/5），构造时锁定并决定 zones 数组结构。
   private readonly kConfig: 2 | 3 | 5;
 
@@ -310,6 +319,8 @@ export class MemoryManager implements IMemoryManager {
     if (patch.poolMode && patch.poolMode !== this.pool.poolMode) {
       // 池模式真正变化时重置物理池归属账本并同步重置默认五开关（外部显式传入开关回调则优先尊重外部）。
       this.pool.configure(patch.poolMode);
+      // QF 热页栈依赖 GLOBAL 池的现有页集合；跨池模式后旧栈不再具有可比性，整体清空。
+      this.quickFitRecentPfns.clear();
       next.poolMode = patch.poolMode;
       this.localSwitches = presetSwitchesFor(this.groupId, patch.poolMode, this.globalMode);
       next.getPolicySwitches = patch.getPolicySwitches ?? (() => this.localSwitches);
@@ -324,6 +335,8 @@ export class MemoryManager implements IMemoryManager {
     this.globalMode = inferGlobalMode(opts.groupId, opts.globalMode);
     // 新策略从环首开始重放；游标属于算法运行状态，不能跨组继承。
     this.nextFitCursor = 0;
+    // Quick Fit 热页顺序也属于上一策略的运行状态，切组时必须清零。
+    this.quickFitRecentPfns.clear();
     this.deps.poolMode = opts.poolMode;
     this.deps.fallbackZoneId = this.kConfig === 2 ? 'Z_SLOW' : 'Z_NORMAL';
     this.localSwitches = { ...presetSwitchesFor(this.groupId, opts.poolMode, this.globalMode), ...(opts.switches ?? {}) };
@@ -690,12 +703,12 @@ export class MemoryManager implements IMemoryManager {
           decision.reasonText = `C1 循环首次适应：绕环命中兼容页，下一轮从游标 ${next.nextCursor} 继续`;
         }
       } else if (this.globalMode === 'QF') {
-        // Quick Fit 的精确尺寸桶已由 globalSlabBySlotSize 在构造 candidatePages 前完成；
-        // 这里只沿目标尺寸链取最小 pfn。其命中结果可与 FF 相同，但搜索范围只有目标桶。
-        chosenPage = pickQuickFitPage(candidatePages);
+        // Quick Fit 的精确尺寸桶已由 globalSlabBySlotSize 完成；这里再把该桶最近新开
+        // 或最近释放出空槽的页栈交给纯函数，按 LIFO 复用热页而非退化成最小 pfn 的 FF。
+        chosenPage = pickQuickFitPage(candidatePages, this.quickFitRecentPfns.get(slotSize) ?? []);
         if (chosenPage) {
           decision.reasonCode = 'RC_LIFE_ZONE_PARTIAL';
-          decision.reasonText = `C3 快速适应：在已分好的 ${slotSize}B 精确尺寸链内取最小 pfn`;
+          decision.reasonText = `C3 快速适应：在 ${slotSize}B 精确尺寸桶内优先复用最近释放/新开的兼容页`;
         }
       } else {
         // G1 首次适应：最小 PFN 的兼容未满页。
@@ -854,6 +867,33 @@ export class MemoryManager implements IMemoryManager {
     };
   }
 
+  /**
+   * 把指定 Slab 页移动到 Quick Fit 对应尺寸桶栈顶。
+   *
+   * 只有 GLOBAL + QF 才维护该辅助状态；其它策略调用是空操作，确保经典基线不被
+   * 隐式改动。同页重复释放时先删除旧位置再压栈，从而避免同一 PFN 占多个栈项。
+   */
+  private touchQuickFitRecentPage(page: SlabPageInfo): void {
+    if (this.pool.poolMode !== 'GLOBAL' || this.globalMode !== 'QF') return;
+    let stack = this.quickFitRecentPfns.get(page.slotSize);
+    if (!stack) {
+      stack = [];
+      this.quickFitRecentPfns.set(page.slotSize, stack);
+    }
+    const oldIndex = stack.indexOf(page.pfn);
+    if (oldIndex >= 0) stack.splice(oldIndex, 1);
+    stack.push(page.pfn);
+  }
+
+  // 从 QF 热页栈精准移除已满或已回收页；桶空时顺手删除键，避免长期积累空数组。
+  private removeQuickFitRecentPage(page: SlabPageInfo): void {
+    const stack = this.quickFitRecentPfns.get(page.slotSize);
+    if (!stack) return;
+    const index = stack.indexOf(page.pfn);
+    if (index >= 0) stack.splice(index, 1);
+    if (stack.length === 0) this.quickFitRecentPfns.delete(page.slotSize);
+  }
+
   private placeBlockInSlabPage(
     page: SlabPageInfo,
     req: KernelAllocRequest,
@@ -911,6 +951,15 @@ export class MemoryManager implements IMemoryManager {
     page.slotBlocks[slotIndex] = blockId;
     page.liveSlots += 1;
     page.lastTouchTick = req.tick;
+    if (this.pool.poolMode === 'GLOBAL' && this.globalMode === 'QF') {
+      if (page.liveSlots >= page.totalSlots) {
+        // 满页不再拥有可复用空槽，必须立刻离开热页栈，防止后续请求反复跳过它。
+        this.removeQuickFitRecentPage(page);
+      } else if (isNewPage) {
+        // 新建页刚出现空槽，作为该尺寸桶最新热页放到栈顶；后续 QF 请求会继续填它。
+        this.touchQuickFitRecentPage(page);
+      }
+    }
     if (!isNewPage) pte.refCount += 1;
     const zIdx = findZoneIndex(this.zones, page.ownerZone);
     // 放槽后页可能从 1 槽变满或仍保持部分占用，同步站点未满页索引。
@@ -1138,6 +1187,8 @@ export class MemoryManager implements IMemoryManager {
     // 空页回收铁律守卫：只有 liveSlots===0 且仍在主表中才执行；幂等防止重复回收同一片。
     // 只要页内还有 1 个活槽（PTE.refCount>0）就绝不删 PTE、绝不删反查、绝不归还物理片。
     if (page.liveSlots !== 0 || !this.slabPages.has(page.pfn)) return;
+    // QF 热页栈不得保留已归还物理片的陈旧 PFN；先从桶中精确删除，再做后续解绑。
+    this.removeQuickFitRecentPage(page);
     const table = this.tableForSlabPage(page);
     const vpn = table.pfnToVpn.get(page.pfn);
     // 物理片归还前必须先完成 ① 删正向 PTE、删反向 pfnToVpn、归还 vpn 位图位，绝不留幽灵 PTE 指向空闲片。
@@ -1259,6 +1310,10 @@ export class MemoryManager implements IMemoryManager {
         // Slab 槽释放：槽位置 0、liveSlots-1、PTE.refCount-1；三者保持严格相等（PTE.refCount === liveSlots）。
         page.slotBlocks[b.slotIndex] = 0;
         page.liveSlots -= 1;
+        if (this.pool.poolMode === 'GLOBAL' && this.globalMode === 'QF' && page.liveSlots > 0) {
+          // 释放使该页重新出现空槽，按 Quick Fit LIFO 规则放到对应尺寸桶最热端。
+          this.touchQuickFitRecentPage(page);
+        }
         const table = this.tableForSlabPage(page);
         const vpn = table.pfnToVpn.get(page.pfn);
         if (vpn !== undefined) {
@@ -1597,6 +1652,9 @@ export class MemoryManager implements IMemoryManager {
       let nonSharedCount = 0;
       let retainedCount = 0;
       const partial: Record<string, number> = { '64': 0, '128': 0, '256': 0, '512': 0, '1024': 0, '2048': 0 };
+      // 聚簇证据键 = slotSize:pageLifeClass:allocSiteId。只有非共享、仍可继续放槽的
+      // 未满页才计数；共享页不参与该加成，UNKNOWN 页也不会被后续已知寿命档误引用。
+      const clusterSiteCounts: Record<string, number> = {};
       for (const pfnSet of zone.slabPagesByClass.values()) {
         for (const pfn of pfnSet) {
           const page = this.slabPages.get(pfn);
@@ -1604,7 +1662,11 @@ export class MemoryManager implements IMemoryManager {
           if (!page || page.isSharedPage) continue;
           nonSharedCount += 1;
           if (page.liveSlots <= Math.floor(page.totalSlots / 2)) retainedCount += 1;
-          if (page.liveSlots < page.totalSlots) partial[String(page.slotSize)] = (partial[String(page.slotSize)] ?? 0) + 1;
+          if (page.liveSlots < page.totalSlots) {
+            partial[String(page.slotSize)] = (partial[String(page.slotSize)] ?? 0) + 1;
+            const clusterKey = `${page.slotSize}:${page.pageLifeClass}:${page.clusterSiteId}`;
+            clusterSiteCounts[clusterKey] = (clusterSiteCounts[clusterKey] ?? 0) + 1;
+          }
         }
       }
       const summary: ZoneSummary = {
@@ -1613,6 +1675,8 @@ export class MemoryManager implements IMemoryManager {
         slabPageCount: nonSharedCount,
         retainedPermille: nonSharedCount > 0 ? Math.floor((retainedCount * 1000) / nonSharedCount) : 0,
         partialPagesByClass: partial,
+        // 路由器按复合键 O(1) 查询；没有匹配的已知寿命页时该对象为空但字段仍存在。
+        clusterSiteCounts,
       };
       if (this.pool.poolMode === 'G3_QUOTA') {
         // G3 专属字段供份额条绘制三段结构：非空占用、私有空闲、基础设施借用（三者之和恒等于该区配额）。

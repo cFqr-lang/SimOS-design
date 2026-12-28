@@ -14,6 +14,7 @@ import {
 import {
   pickBestFitPage, pickFirstFitPage, pickNextFitPage, pickQuickFitPage, pickWorstFitPage,
 } from '../../src/core/memory/slab';
+import { MetricsSampler } from '../../src/core/memory/metrics';
 import { PolicyEngine } from '../../src/core/policy';
 import type {
   KernelAllocRequest, MemoryDeps, PolicySwitches, SlabPageInfo,
@@ -69,6 +70,9 @@ describe('五种经典放置策略', () => {
     expect(pickBestFitPage(candidates)?.pfn).toBe(0);
     expect(pickWorstFitPage(candidates)?.pfn).toBe(1);
     expect(pickQuickFitPage(candidates)?.pfn).toBe(0);
+    // QF 桶内热页栈为旧→新：栈顶 pfn1 优先于最小 pfn0；失效/满载项会被安全跳过。
+    expect(pickQuickFitPage(candidates, [0, 1])?.pfn).toBe(1);
+    expect(pickQuickFitPage(candidates, [99, 0])?.pfn).toBe(0);
 
     // Next Fit 从游标 1 开始：pfn1 距离 0 最先命中；游标 3 时只有 pfn0 在回绕第一格。
     expect(pickNextFitPage(candidates, 1, 8)).toEqual({ page: candidates[2], nextCursor: 2 });
@@ -92,7 +96,7 @@ describe('五种经典放置策略', () => {
     expect(memory.getBlock(third.blockId)!.pfns).toEqual([2]);
   });
 
-  test('Worst Fit 在多个半满页中选最空页，Quick Fit 在精确尺寸桶内命中', () => {
+  test('Worst Fit 选最空页，Quick Fit 按热页栈复用并与 First Fit 产生真实差异', () => {
     const worst = new MemoryManager(8, deps(), { groupId: 'C2_WF' });
     const ids: number[] = [];
     for (let i = 0; i < 5; i += 1) {
@@ -109,19 +113,70 @@ describe('五种经典放置策略', () => {
     expect(worst.getBlock(worstOutcome.blockId)!.pfns).toEqual([1]);
     expect(worstOutcome.decision?.reasonText).toContain('最坏适应');
 
-    const quick = new MemoryManager(8, deps(), { groupId: 'C3_QF' });
-    const q1 = quick.sysAlloc(req(1, 1024, 1));
-    const q2 = quick.sysAlloc(req(1, 1024, 2));
-    expect(q1.ok && q2.ok).toBe(true);
-    expect(quick.getBlock(q2.blockId)!.pfns).toEqual(quick.getBlock(q1.blockId)!.pfns);
-    expect(q2.decision?.reasonText).toContain('快速适应');
-    expect(q2.decision?.reasonText).toContain('1024B');
+    // 用同一分配/释放历史比较 G1_FF 与 C3_QF。前六块使 pfn0 满、pfn1 两槽，
+    // 随后依次释放 pfn0 与 pfn1 各一槽，使 pfn1 成为 Quick Fit 桶内最近释放的热页。
+    const run = (groupId: 'G1_FF' | 'C3_QF', tickBase: number): { memory: MemoryManager; finalPfn: number; decisionText: string } => {
+      const memory = new MemoryManager(8, deps(), { groupId });
+      const ids: number[] = [];
+      for (let i = 0; i < 6; i += 1) {
+        const out = memory.sysAlloc(req(1, 1024, tickBase + i));
+        expect(out.ok).toBe(true);
+        ids.push(out.blockId);
+      }
+      expect(memory.sysFree(1, 1, null, ids[0]!, tickBase + 6)).toBe(true);
+      expect(memory.sysFree(1, 1, null, ids[4]!, tickBase + 7)).toBe(true);
+      const out = memory.sysAlloc(req(1, 1024, tickBase + 8));
+      expect(out.ok).toBe(true);
+      return {
+        memory,
+        finalPfn: memory.getBlock(out.blockId)!.pfns[0]!,
+        decisionText: out.decision?.reasonText ?? '',
+      };
+    };
+    const firstFit = run('G1_FF', 100);
+    const quickFit = run('C3_QF', 200);
+    // FF 永远回到最小 pfn0；QF 必须复用刚释放冷却槽的 pfn1，证明不再与 G1 逐项等价。
+    expect(firstFit.finalPfn).toBe(0);
+    expect(quickFit.finalPfn).toBe(1);
+    expect(quickFit.decisionText).toContain('快速适应');
+    expect(quickFit.decisionText).toContain('1024B');
   });
 
   test('经典全局组是后台整理基线，即使外部误开整理开关也不产生矛盾建议', () => {
     // C 组默认 compaction=false；这里故意覆盖为 true，验证策略引擎仍按 GLOBAL 基线身份拦截。
     const engine = new PolicyEngine({ groupId: 'C2_WF', switches: { enable_compaction: true } });
     expect(engine.onTick(500).suggestCompact).toBe(false);
+  });
+
+  test('运行时 ZoneSummary 带精确聚簇证据键，供 router 判定 +25 分', () => {
+    const memoryDeps = deps();
+    memoryDeps.poolMode = 'LIFETIME_ZONES';
+    memoryDeps.decideAllocation = () => ({
+      targetZoneId: 'Z_FAST', lifeClassUsed: 'FAST', reasonCode: 'RC_LIFE_ZONE_NEW',
+      reasonText: '聚类证据夹具固定进入快区', zoneScores: {}, requestPageMerge: false,
+    });
+    const memory = new MemoryManager(8, memoryDeps, { groupId: 'G4_OURS', kConfig: 3 });
+    const outcome = memory.sysAlloc({ ...req(1, 512, 1), allocSiteId: 'cluster-site@N0' });
+    expect(outcome.ok).toBe(true);
+    const fast = memory.getZoneSummaries().find((summary) => summary.zoneId === 'Z_FAST')!;
+    // 512B 请求映射到 512 槽宽；新页为 FAST 且仍半满，复合键计数必须精确为 1。
+    expect(fast.clusterSiteCounts?.['512:FAST:cluster-site@N0']).toBe(1);
+    expect(fast.clusterSiteCounts?.['512:NORMAL:cluster-site@N0']).toBeUndefined();
+  });
+});
+
+describe('指标采样精度', () => {
+  test('strandedWastePermille 不因逐点 floor 丢失低于 1‰ 的非零滞留', () => {
+    const totalBytes = 4096 * 4096;
+    const sampler = new MetricsSampler(totalBytes);
+    // 16000B≈0.954‰、18000B≈1.073‰；各 16 个点的真实时间均值≈1.013‰，
+    // 正确口径期末取整为 1；旧实现逐点得到 0/1 后再平均会错误得到 0。
+    sampler.advanceTo(32 * 16, () => ({
+      freePoolFrames: 100,
+      strandedBytes: sampler.sampleCount % 2 === 0 ? 16000 : 18000,
+    }));
+    expect(sampler.sampleCount).toBe(32);
+    expect(sampler.strandedWastePermille()).toBe(1);
   });
 });
 

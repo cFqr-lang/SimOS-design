@@ -216,11 +216,30 @@ export function pickNextFitPage(
  *
  * 传统 Quick Fit 先按常用容量建立多条空闲链，申请时先查精确链，未命中再查更大链。
  * SimOS 的 globalSlabBySlotSize 已在进入本函数前按 64/128/256/512/1024/2048B
- * 精确分桶，因此这里只需在目标尺寸链内取最小 pfn：查桶是 O(1)，桶内选择是 O(n)。
- * 这个结果可能和 First Fit 相同，但二者并不重复：关闭分桶后 First Fit 仍需扫描所有
- * 尺寸的页；Quick Fit 的“先分桶再选页”正是它避免全表扫描的机制。
+ * 精确分桶。若在桶内仍取最小 pfn，结果会与 G1_FF 完全相同，无法构成诚实对照；
+ * 因此这里实现教材 Quick Fit 的“空闲链 LIFO 复用”思想：桶维护最近新开或最近
+ * 释放过槽位的页栈，优先复用栈顶仍兼容的页，栈中没有可用页时才退回最小 pfn。
+ * recentPfns 按“旧→新”排列；本函数只读不修改，实际压栈/去重在 MemoryManager
+ * 的统一分配释放原语里完成，避免纯选页函数偷偷修改输入。
+ *
+ * @param candidates 已按尺寸档、页类别、进程纯度与未满条件过滤的兼容页
+ * @param recentPfns 该尺寸桶的最近使用页栈（旧→新），旧/满/不兼容项会被惰性跳过
  */
-export function pickQuickFitPage(candidates: readonly SlabPageInfo[]): SlabPageInfo | null {
+export function pickQuickFitPage(
+  candidates: readonly SlabPageInfo[],
+  recentPfns: readonly number[] = [],
+): SlabPageInfo | null {
+  if (candidates.length === 0) return null;
+  // 用候选 pfn 集合把栈中已满载、被整理回收或属于其它进程的陈旧项安全过滤掉。
+  const eligible = new Set<number>();
+  for (const page of candidates) eligible.add(page.pfn);
+  for (let i = recentPfns.length - 1; i >= 0; i -= 1) {
+    const pfn = recentPfns[i]!;
+    if (!eligible.has(pfn)) continue;
+    // 栈从尾到头就是“最近一次释放/新开”到“更早”的顺序，首个合法项即 Quick Fit 命中。
+    return candidates.find((page) => page.pfn === pfn) ?? null;
+  }
+  // 热页栈为空或全部失效时采用确定性的最小 pfn，保证行为可复现且不误报伪差异。
   return pickFirstFitPage(candidates);
 }
 

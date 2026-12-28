@@ -86,8 +86,9 @@ export const POLICY_PRESETS: Record<PolicyGroupId, PolicyPreset> = {
     poolMode: 'GLOBAL', usesLifetimeZones: false, globalMode: 'WF',
   },
   C3_QF: {
-    // 经典快速适应：按 64B~2048B 精确槽宽维护互不混合的候选桶，申请只查对应桶。
-    // 开关配置与 G1/G2 完全一致，使性能差异只来自“先分桶、后选页”的数据组织方式。
+    // 经典快速适应：按 64B~2048B 精确槽宽维护互不混合的候选桶，桶内以“最近释放/
+    // 新开页优先”的 LIFO 热页栈服务下一次申请；不是把桶内选页偷换成最小 PFN 的 FF。
+    // 开关配置与 G1/G2 完全一致，确保差异只来自 Quick Fit 的桶与热页复用规则。
     groupId: 'C3_QF', label: 'Quick-Fit 快速适应（尺寸桶）', shortLabel: 'C3 快速适应',
     switches: switchesOf({
       enable_behavior_trace: false, enable_online_profile: false,

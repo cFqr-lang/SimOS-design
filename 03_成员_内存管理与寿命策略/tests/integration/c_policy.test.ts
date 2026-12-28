@@ -745,6 +745,63 @@ describe('策略预设、选区公式、推断公式与场景计划扩展测试'
     expect(new LifecyclePolicy(false).getSwitches().enable_online_profile).toBe(false);
   });
 
+  test('selectZone 跨区聚簇 +25 只认同槽宽、同寿命档、同站点的未满页证据', () => {
+    const z3 = getZonePresets(3);
+    const summaries = makeZones(['Z_FAST', 'Z_NORMAL', 'Z_SLOW']);
+    const fastEstimate = inferLifecycle({
+      fastCount: 32, normalCount: 0, slowCount: 0, windowSamples: 32,
+      overdueMidRaw: 0, overdueLongRaw: 0, behaviorTag: 'BT_UNKNOWN', onlineProfile: true,
+    });
+    const request = makeReq({ sizeBytes: 512, allocSiteId: 'req_site@N0' });
+    const baseline = selectZone(request, fastEstimate, z3, summaries, PRESSURE, ALL_TRUE_SWITCHES);
+
+    const withScores = (counts: Record<string, number> | undefined): ZoneSummary[] => summaries.map((summary) =>
+      summary.zoneId === 'Z_NORMAL'
+        ? { ...summary, ...(counts ? { clusterSiteCounts: counts } : {}) }
+        : { ...summary });
+
+    // 正向：Z_NORMAL 中确有 512B、FAST、req_site@N0 的未满非共享页，目标区精确加 25。
+    const matched = selectZone(
+      request, fastEstimate, z3,
+      withScores({ '512:FAST:req_site@N0': 1 }), PRESSURE, ALL_TRUE_SWITCHES,
+    );
+    expect(matched.zoneScores['Z_NORMAL']).toBe(baseline.zoneScores['Z_NORMAL']! + 25);
+
+    // 负向一：同站点但只有 NORMAL 寿命页，不能给当前 FAST 请求错误加分。
+    const otherLife = selectZone(
+      request, fastEstimate, z3,
+      withScores({ '512:NORMAL:req_site@N0': 1 }), PRESSURE, ALL_TRUE_SWITCHES,
+    );
+    expect(otherLife.zoneScores['Z_NORMAL']).toBe(baseline.zoneScores['Z_NORMAL']);
+
+    // 负向二：槽宽不同也不是同一聚簇桶。
+    const otherSlot = selectZone(
+      request, fastEstimate, z3,
+      withScores({ '1024:FAST:req_site@N0': 1 }), PRESSURE, ALL_TRUE_SWITCHES,
+    );
+    expect(otherSlot.zoneScores['Z_NORMAL']).toBe(baseline.zoneScores['Z_NORMAL']);
+
+    // 负向三：UNKNOWN 不聚簇，即使摘要里恰好存在 UNKNOWN 计数也不得加分。
+    const unknownEstimate = inferLifecycle({
+      fastCount: 0, normalCount: 0, slowCount: 0, windowSamples: 0,
+      overdueMidRaw: 0, overdueLongRaw: 0, behaviorTag: 'BT_UNKNOWN', onlineProfile: true,
+    });
+    const unknownBase = selectZone(request, unknownEstimate, z3, summaries, PRESSURE, ALL_TRUE_SWITCHES);
+    const unknownWithEvidence = selectZone(
+      request, unknownEstimate, z3,
+      withScores({ '512:UNKNOWN:req_site@N0': 1 }), PRESSURE, ALL_TRUE_SWITCHES,
+    );
+    expect(unknownWithEvidence.zoneScores['Z_NORMAL']).toBe(unknownBase.zoneScores['Z_NORMAL']);
+
+    // 负向四：A4 关闭 enable_context_cluster 后，即使证据完全匹配也不加分。
+    const clusterOff = selectZone(
+      request, fastEstimate, z3,
+      withScores({ '512:FAST:req_site@N0': 1 }), PRESSURE,
+      { ...ALL_TRUE_SWITCHES, enable_context_cluster: false },
+    );
+    expect(clusterOff.zoneScores['Z_NORMAL']).toBe(baseline.zoneScores['Z_NORMAL']);
+  });
+
   test('onTick 后台整理建议冷却与开关管辖、先验与行为优先级', () => {
     const g4 = new PolicyEngine();
     const zonesHigh = makeZones(['Z_FAST', 'Z_NORMAL', 'Z_SLOW'], 600);

@@ -114,39 +114,6 @@ function rawScoreRow(
   }
 }
 
-/**
- * ZoneSummary 标准契约不含站点页明细；若调用方附带站点聚簇扩展统计则精确判定 +25，
- * 否则不在选区层猜测站点命中（具体页内第一键由内存层按 6.3 精确过滤）。
- */
-// 为什么不在标准 ZoneSummary 里硬凑站点分：标准契约只含各区总体 retainedPermille 等汇总，不含每个站点的页分布；
-// 若选区层凭空给所有区 +25，所有区加同一个常数等于没加，反而制造“有聚簇感知”的假象。
-// 因此只有调用方显式附带扩展站点明细时才给真实加分；平时返回 false，真正的页内第一键聚簇由内存层 slab.ts 精确执行。
-function hasClusterEvidence(summary: ZoneSummary | undefined, slotSize: number, allocSiteId: string): boolean {
-  if (!summary || slotSize === 0) return false;
-  const ext = summary as ZoneSummary & {
-    clusterSiteCounts?: Record<string, number>;
-    partialPagesBySite?: Record<string, number> | Map<string, number>;
-    clusterSites?: Iterable<string> | Record<string, number>;
-  };
-  // 兼容三种可选扩展形态：计数映射、Map 型站点桶，以及可迭代集合/字典，全部要求明确记录该站点存在才判命中。
-  if (ext.clusterSiteCounts && (ext.clusterSiteCounts[allocSiteId] ?? 0) > 0) return true;
-  // 兼容 partialPagesBySite 扩展字段（Map 或普通对象两种容器类型），统计值 >0 才认作存在同站点未满页。
-  const bySite = ext.partialPagesBySite;
-  if (bySite instanceof Map) return (bySite.get(allocSiteId) ?? 0) > 0;
-  if (bySite && (bySite[allocSiteId] ?? 0) > 0) return true;
-  if (ext.clusterSites) {
-    // 兼容可迭代容器（Set/数组）与普通键值对象：有 Symbol.iterator 就迭代比对字符串，否则按键查计数。
-    const iterable = (ext.clusterSites as { [Symbol.iterator]?: unknown })[Symbol.iterator];
-    if (typeof iterable === 'function') {
-      for (const item of ext.clusterSites as Iterable<unknown>) if (item === allocSiteId) return true;
-    } else {
-      const rec = ext.clusterSites as Record<string, number>;
-      if ((rec[allocSiteId] ?? 0) > 0) return true;
-    }
-  }
-  return false;
-}
-
 export function selectZone(
   req: KernelAllocRequest,
   estimate: LifecycleEstimate,
@@ -201,9 +168,16 @@ export function selectZone(
     if (isSmall && summary && summary.retainedPermille > 300) {
       pressureAdjust = -Math.min(60, Math.floor((summary.retainedPermille - 300) / 5));
     }
-    // 聚簇加分 +25：同样只对小对象、聚簇开关开启、寿命档非 UNKNOWN 且有明确站点证据时给予，避免未学清上下文乱聚簇。
+    // 聚簇加分 +25 严格按 §6.2：必须是 Slab 小对象、聚簇开关开启、寿命档已确定，
+    // 且目标区存在同 slotSize、同 pageLifeClass、同 allocSiteId 的未满页。
+    // 键中的三段缺一不可：只看站点会把旧 NORMAL 页误当成当前 FAST 请求的聚簇证据。
+    // clusterSiteCounts 是冻结契约中的可选字段；复合键把槽宽、寿命档和调用站点绑定，
+    // 避免同站点但不同寿命档的页面误加 §6.2 的 +25 分。
+    const clusterCounts = summary?.clusterSiteCounts;
+    const clusterKey = `${slotSize}:${estimate.lifeClass}:${req.allocSiteId}`;
+    const hasExactClusterEvidence = (clusterCounts?.[clusterKey] ?? 0) > 0;
     const clusterBonus = isSmall && switches.enable_context_cluster && estimate.lifeClass !== 'UNKNOWN'
-      && hasClusterEvidence(summary, slotSize, req.allocSiteId) ? 25 : 0;
+      && hasExactClusterEvidence ? 25 : 0;
 
     // 总分夹紧在 [0,1000] 千分比区间，保证分数条与日志数值规整。
     const score = Math.min(1000, Math.max(0, score1 + pressureAdjust + clusterBonus));
