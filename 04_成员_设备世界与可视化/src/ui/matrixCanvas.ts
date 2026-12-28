@@ -1,9 +1,9 @@
 import type { ZoneConfig, ZoneSummary } from '../core/types';
 import { el, get2dContext, setText } from './native_api';
 
-// 公共空闲片池 FreePool 固定深灰色，避免被误认为某个寿命区。
-export const FREEPOOL_COLOR = '#1E293B';
-// 全局混放占用（owner=-2）固定灰蓝色，与寿命分区调色板严格区分。
+// 公共空闲片池 FreePool 固定浅灰，避免被误认为某个寿命区，并与浅色画布形成清晰区分。
+export const FREEPOOL_COLOR = '#DCE4EE';
+// 全局混放占用（owner=-2）固定中灰蓝色，与寿命分区调色板严格区分。
 export const GLOBAL_OWNER_COLOR = '#64748B';
 
 // 矩阵绘制所需的最小内存渲染快照结构，完整快照与精简视图均可满足。
@@ -147,9 +147,9 @@ function buildShades(hex: string): string[] {
   const list: string[] = [];
   for (let i = 0; i <= 20; i += 1) {
     const fill = i / 20;
-    // 亮度系数从 0.45 线性升到 1.0，再换算为向深色背景混合的比例。
-    const brightness = 0.45 + 0.55 * fill;
-    list.push(mixHex(hex, '#0B1020', 1 - brightness));
+    // 亮度混合：低占用偏向浅底色，满占用趋向所属区纯饱和色，适配亮色调画布。
+    const saturation = 0.42 + 0.58 * fill;
+    list.push(mixHex(hex, '#F1F5F9', 1 - saturation));
   }
   return list;
 }
@@ -271,8 +271,8 @@ export function drawMatrix(canvas: HTMLCanvasElement, options: DrawMatrixOptions
   // showFlags 默认开启，显式传 false 才关闭斜线与角标。
   const showFlags = options.showFlags !== false;
 
-  // 用深色背景清空整块画布。
-  ctx.fillStyle = '#0B1020';
+  // 用明亮浅灰白背景清空整块画布。
+  ctx.fillStyle = '#F8FAFC';
   ctx.fillRect(0, 0, sizeCss, sizeCss);
 
   // 为每个寿命区预计算 21 级占用亮度色板，以及 G3 私有空闲的半透明基色。
@@ -308,10 +308,10 @@ export function drawMatrix(canvas: HTMLCanvasElement, options: DrawMatrixOptions
         // bit3（值 8）：私有空闲配额片，染所属区低透明度同色。
         color = privateFreeBase[zi] ?? hexAlpha(zones[0]?.colorHex ?? '#38BDF8', 0.22);
       } else if (flags & 16) {
-        // bit4（值 16）：基础设施栈借用页，染压暗 55% 的所属区颜色。
-        color = mixHex(zones[zi]?.colorHex ?? '#64748B', '#0B1020', 0.55);
+        // bit4（值 16）：基础设施栈借用页，染深 slate 混合所属区颜色以区分普通业务页。
+        color = mixHex(zones[zi]?.colorHex ?? '#64748B', '#334155', 0.48);
       } else if (zi === 255 || (owner === -1 && zi !== 254 && zi < 254)) {
-        // zoneIndex=255 或无属主普通空闲片：统一 FreePool 深灰。
+        // zoneIndex=255 或无属主普通空闲片：统一 FreePool 浅灰。
         color = FREEPOOL_COLOR;
       } else if (zi === 254 || owner === -2) {
         // zoneIndex=254 或 owner=-2：全局混放策略占用统一灰蓝，绝不伪装寿命区颜色。
@@ -327,9 +327,9 @@ export function drawMatrix(canvas: HTMLCanvasElement, options: DrawMatrixOptions
 
   // 标志位纹理叠加：格子太小（小于 3px）时关闭以免糊成一片。
   if (showFlags && g.cell >= 3) {
-    // 第一遍合并路径：非私有空闲的栈相关页（bit0，值 1）画浅色反斜线，批量一次 stroke。
+    // 第一遍合并路径：非私有空闲的栈相关页（bit0，值 1）画深色反斜线，批量一次 stroke。
     ctx.lineWidth = Math.max(0.65, Math.min(1.6, g.cell * 0.1));
-    ctx.strokeStyle = 'rgba(226, 232, 240, 0.52)';
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.45)';
     ctx.beginPath();
     let hasStack = false;
     for (let row = rowStart; row <= rowEnd; row += 1) {
@@ -392,8 +392,8 @@ export function drawMatrix(canvas: HTMLCanvasElement, options: DrawMatrixOptions
       if (hasInfra) ctx.stroke();
     }
 
-    // 共享页标记（bit2，值 4）：在格内画浅色内描边方框。
-    ctx.strokeStyle = 'rgba(226, 232, 240, 0.72)';
+    // 共享页标记（bit2，值 4）：在格内画深墨色内描边方框。
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.72)';
     ctx.lineWidth = Math.max(0.6, g.cell * 0.08);
     ctx.beginPath();
     let hasShared = false;
@@ -426,17 +426,17 @@ export function drawMatrix(canvas: HTMLCanvasElement, options: DrawMatrixOptions
     drawOverlayEffects(ctx, g, options.ts, options.effects ?? [], options.flows ?? []);
   }
 
-  // 悬停高亮框：鼠标命中的 PFN 外扩 1px 画白色亮边框。
+  // 悬停高亮框：鼠标命中的 PFN 外扩 1px 画深色醒目边框。
   if (options.highlightPfn !== undefined && options.highlightPfn >= 0 && options.highlightPfn < options.totalFrames) {
     const col = options.highlightPfn % g.cols;
     const row = Math.floor(options.highlightPfn / g.cols);
-    ctx.strokeStyle = '#F8FAFC';
+    ctx.strokeStyle = '#0F172A';
     ctx.lineWidth = 2;
     ctx.strokeRect(g.left + col * g.cell - 1, g.top + row * g.cell - 1, drawSize + 2, drawSize + 2);
   }
 
   // 最后画整个矩阵网格的外围边框，并返回几何信息供外部复用。
-  ctx.strokeStyle = '#24304A';
+  ctx.strokeStyle = '#CBD5E1';
   ctx.lineWidth = 1;
   ctx.strokeRect(g.left - 1, g.top - 1, g.cols * g.cell + 2, g.rows * g.cell + 2);
   return g;
@@ -523,9 +523,9 @@ export class ShareBarRenderer {
       node.style.backgroundColor = hexAlpha(z.colorHex, 0.24);
       node.style.backgroundImage = `repeating-linear-gradient(135deg, ${hexAlpha(z.colorHex, 0.72)} 0px, ${hexAlpha(z.colorHex, 0.72)} 2px, transparent 2px, transparent 6px)`;
     } else if (spec.kind === 'infra' && z) {
-      // 栈借用：压暗底色叠浅色细斜纹。
-      node.style.backgroundColor = mixHex(z.colorHex, '#0B1020', 0.55);
-      node.style.backgroundImage = `repeating-linear-gradient(135deg, rgba(226,232,240,0.34) 0px, rgba(226,232,240,0.34) 1px, transparent 1px, transparent 5px)`;
+      // 栈借用：混入深色基调叠细斜纹以与业务占用区分。
+      node.style.backgroundColor = mixHex(z.colorHex, '#334155', 0.45);
+      node.style.backgroundImage = `repeating-linear-gradient(135deg, rgba(248,250,252,0.5) 0px, rgba(248,250,252,0.5) 1px, transparent 1px, transparent 5px)`;
     }
   }
 

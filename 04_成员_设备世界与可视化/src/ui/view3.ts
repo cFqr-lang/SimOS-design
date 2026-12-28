@@ -39,8 +39,8 @@ interface MetricRowDef {
 }
 
 // 左右策略在曲线与图例中的固定配色（左琥珀橙、右天蓝）以及默认时长、采样间隔与最大样本点数常量
-const LEFT_COLOR = '#F59E0B';
-const RIGHT_COLOR = '#38BDF8';
+const LEFT_COLOR = '#D97706';
+const RIGHT_COLOR = '#0284C7';
 const DURATION_TICKS = 20000;
 const SAMPLE_STEP = 25;
 const MAX_SAMPLES = 1000;
@@ -83,28 +83,18 @@ function scenarioLabel(id: ScenarioId): string {
   return `${id} ${rest || raw}`;
 }
 
-// 视图三静态骨架模板：策略/场景/种子工具栏、左右小物理页矩阵卡、四张时序对比图卡片与客观指标实时对比表
-// 模板内的插值仅生成固定的策略选项与场景选项，表格主体行由构造函数调用 buildTableSkeleton 动态创建
+// 视图三精简骨架：单行对比工具栏 + 左右迷你矩阵卡 + 标签切换（曲线图 / 12 项对比表）；
+// 策略与场景种子配置收纳到 #v3-settings-modal 弹窗中。
 export const VIEW3_HTML = `
   <div class="v3-toolbar panel">
-    <label class="cfg-item">左策略
-      <select id="view3-left-policy" data-testid="view3-left-policy" aria-label="左侧对比策略">${policyOptionsHtml()}</select>
-    </label>
-    <label class="cfg-item">右策略
-      <select id="view3-right-policy" data-testid="view3-right-policy" aria-label="右侧对比策略">${policyOptionsHtml()}</select>
-    </label>
-    <button id="btn-swap" data-testid="btn-swap">⇄ 互换左右</button>
-    <label class="cfg-item">场景
-      <select id="view3-scenario" data-testid="view3-scenario" aria-label="视图三对比场景">
-        ${SCENARIO_IDS.map((id) => `<option value="${id}">${scenarioLabel(id)}</option>`).join('')}
-      </select>
-    </label>
-    <label class="cfg-item">种子
-      <input id="view3-seed" data-testid="view3-seed" type="number" min="0" step="1" value="42" aria-label="视图三随机种子" />
-    </label>
-    <button id="btn-v3-reset" data-testid="btn-v3-reset" class="primary">加载并复位</button>
-    <button id="btn-v3-run" data-testid="btn-v3-run">⏸ 暂停对比</button>
-    <button id="btn-v3-step" data-testid="btn-v3-step">单步 100 tick</button>
+    <span id="v3-cfg-summary" class="cfg-summary-pill mono">G1_FF vs G4_OURS · S2 · seed=42</span>
+    <button id="btn-open-v3-settings" type="button" class="primary">⚙ 对比设置</button>
+    <button id="btn-swap" data-testid="btn-swap">⇄ 互换</button>
+    <span class="toolbar-sep"></span>
+    <button id="btn-v3-run" data-testid="btn-v3-run">⏸ 暂停</button>
+    <button id="btn-v3-step" data-testid="btn-v3-step">⏭ 单步 100</button>
+    <button id="btn-export-csv" data-testid="btn-export-csv" class="primary">导出 CSV</button>
+    <span id="v3-export-status" class="muted" style="font-size:11px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
     <span class="clock-chip" id="v3-progress">tick <strong id="v3-tick">0</strong> / ${DURATION_TICKS}</span>
   </div>
 
@@ -112,72 +102,109 @@ export const VIEW3_HTML = `
     <div class="v3-matrices-grid">
       <section class="panel v3-matrix-card" id="v3-left-card">
         <div class="v3-mini-wrap">
-          <canvas id="v3-left-matrix" data-testid="v3-left-matrix" width="152" height="152" style="width:152px;height:152px"></canvas>
+          <canvas id="v3-left-matrix" data-testid="v3-left-matrix" width="136" height="136" style="width:136px;height:136px"></canvas>
         </div>
         <div class="v3-mini-info">
           <div class="v3-mini-title" id="v3-left-title">左侧 G1_FF</div>
           <div class="v3-mini-sub" id="v3-left-sub">—</div>
-          <div class="card-footnote" style="padding:4px 0">与右侧加载完全相同的 ScenarioPlan 外部到达计划并严格同步整数 tick。G1/G2/G6 全局混放占用统一灰蓝（zoneIndex=254 / owner=-2），绝不染成寿命区绿页。</div>
         </div>
       </section>
       <section class="panel v3-matrix-card" id="v3-right-card">
         <div class="v3-mini-wrap">
-          <canvas id="v3-right-matrix" data-testid="v3-right-matrix" width="152" height="152" style="width:152px;height:152px"></canvas>
+          <canvas id="v3-right-matrix" data-testid="v3-right-matrix" width="136" height="136" style="width:136px;height:136px"></canvas>
         </div>
         <div class="v3-mini-info">
           <div class="v3-mini-title" id="v3-right-title">右侧 G4_OURS</div>
           <div class="v3-mini-sub" id="v3-right-sub">—</div>
-          <div class="card-footnote" style="padding:4px 0">G4/G3/A* 分区策略按 zoneConfigs 调色板染色：快区橙 #FF6B4A、普通区绿 #10B981、慢区蓝 #3B82F6，格内亮度随槽占用率变化，深灰 #1E293B 为 FreePool。</div>
         </div>
       </section>
     </div>
 
-    <div class="v3-charts-grid">
-      <section class="panel chart-card">
-        <div class="panel-header compact"><h2>① 公共空闲片池剩余片数曲线（FreePool 水位）</h2><span class="muted" style="font-size:11px">单位：片（0~4096）</span></div>
-        <div id="v3-legend-1" class="chart-legend"></div>
-        <div class="chart-canvas-wrap"><canvas id="v3-chart-1" data-testid="v3-chart-1"></canvas></div>
-      </section>
-      <section class="panel chart-card">
-        <div class="panel-header compact"><h2>② 半满滞留页比例 与 累计准入成功率</h2><span class="muted" style="font-size:11px">实线=准入率 · 虚线=半满率（配对防“少干活显得干净”）</span></div>
-        <div id="v3-legend-2" class="chart-legend"></div>
-        <div class="chart-canvas-wrap"><canvas id="v3-chart-2" data-testid="v3-chart-2"></canvas></div>
-      </section>
-      <section class="panel chart-card">
-        <div class="panel-header compact"><h2>③ 累计 OOM 拒绝次数 与 完成任务批次完成数</h2><span class="muted" style="font-size:11px">双纵轴：左 OOM 次数 / 右完成数</span></div>
-        <div id="v3-legend-3" class="chart-legend"></div>
-        <div class="chart-canvas-wrap"><canvas id="v3-chart-3" data-testid="v3-chart-3"></canvas></div>
-      </section>
-      <section class="panel chart-card">
-        <div class="panel-header compact"><h2>④ 累计 Slab 整片归还次数（周转率）</h2><span class="muted" style="font-size:11px">slabPagesRecycled · 单位：次</span></div>
-        <div id="v3-legend-4" class="chart-legend"></div>
-        <div class="chart-canvas-wrap"><canvas id="v3-chart-4" data-testid="v3-chart-4"></canvas></div>
-      </section>
-    </div>
-
-    <section class="panel v3-table-card">
+    <div class="panel v3-main-panel">
       <div class="panel-header compact">
-        <h2>客观指标实时对比表</h2>
-        <div style="display:flex;align-items:center;gap:10px">
-          <span id="v3-export-status" class="muted" style="font-size:11px">CSV 含配置摘要与全部历史采样序列（UTF-8 BOM）</span>
-          <button id="btn-export-csv" data-testid="btn-export-csv" class="primary">导出实验 CSV</button>
+        <div class="subtab-bar inline">
+          <button id="tab-v3-charts" type="button" class="subtab-btn active">实时对比曲线（4 图）</button>
+          <button id="tab-v3-table" type="button" class="subtab-btn">指标对比明细表（12 项）</button>
+        </div>
+        <span class="muted" style="font-size:11px">同源 ScenarioPlan · 严格同步整数 tick</span>
+      </div>
+
+      <div id="v3-pane-charts" class="v3-charts-grid">
+        <section class="panel chart-card">
+          <div class="panel-header compact"><h2>① FreePool 剩余片数曲线</h2><span class="muted" style="font-size:11px">0~4096 片</span></div>
+          <div id="v3-legend-1" class="chart-legend"></div>
+          <div class="chart-canvas-wrap"><canvas id="v3-chart-1" data-testid="v3-chart-1"></canvas></div>
+        </section>
+        <section class="panel chart-card">
+          <div class="panel-header compact"><h2>② 半满滞留率 & 准入率</h2><span class="muted" style="font-size:11px">实线=准入 · 虚线=半满</span></div>
+          <div id="v3-legend-2" class="chart-legend"></div>
+          <div class="chart-canvas-wrap"><canvas id="v3-chart-2" data-testid="v3-chart-2"></canvas></div>
+        </section>
+        <section class="panel chart-card">
+          <div class="panel-header compact"><h2>③ OOM 拒绝 & 完成批次数</h2><span class="muted" style="font-size:11px">左轴 OOM / 右轴完成</span></div>
+          <div id="v3-legend-3" class="chart-legend"></div>
+          <div class="chart-canvas-wrap"><canvas id="v3-chart-3" data-testid="v3-chart-3"></canvas></div>
+        </section>
+        <section class="panel chart-card">
+          <div class="panel-header compact"><h2>④ Slab 整片归还次数</h2><span class="muted" style="font-size:11px">周转率</span></div>
+          <div id="v3-legend-4" class="chart-legend"></div>
+          <div class="chart-canvas-wrap"><canvas id="v3-chart-4" data-testid="v3-chart-4"></canvas></div>
+        </section>
+      </div>
+
+      <div id="v3-pane-table" class="v3-table-card" hidden>
+        <div class="table-wrap">
+          <table class="data-table" id="v3-compare-table" data-testid="v3-compare-table">
+            <thead>
+              <tr>
+                <th>指标</th>
+                <th id="v3-th-left">左侧</th>
+                <th id="v3-th-right">右侧</th>
+                <th>差值（右-左）</th>
+                <th>相对变化 %</th>
+              </tr>
+            </thead>
+            <tbody id="v3-table-body"></tbody>
+          </table>
         </div>
       </div>
-      <div class="table-wrap">
-        <table class="data-table" id="v3-compare-table" data-testid="v3-compare-table">
-          <thead>
-            <tr>
-              <th>指标</th>
-              <th id="v3-th-left">左侧</th>
-              <th id="v3-th-right">右侧</th>
-              <th>差值（右-左）</th>
-              <th>相对变化 %</th>
-            </tr>
-          </thead>
-          <tbody id="v3-table-body"></tbody>
-        </table>
+    </div>
+  </div>
+
+  <!-- 视图三对比参数设置弹窗 -->
+  <div id="v3-settings-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="v3-settings-title" hidden>
+    <div class="modal-card settings-modal-card">
+      <div class="modal-header">
+        <h3 id="v3-settings-title">对比实验参数设置</h3>
+        <button id="btn-close-v3-settings" class="modal-close" type="button" aria-label="关闭对比设置">×</button>
       </div>
-    </section>
+      <div class="modal-body">
+        <div class="settings-grid">
+          <label class="settings-field">
+            <span>左实例策略</span>
+            <select id="view3-left-policy" data-testid="view3-left-policy" aria-label="左侧对比策略">${policyOptionsHtml()}</select>
+          </label>
+          <label class="settings-field">
+            <span>右实例策略</span>
+            <select id="view3-right-policy" data-testid="view3-right-policy" aria-label="右侧对比策略">${policyOptionsHtml()}</select>
+          </label>
+          <label class="settings-field">
+            <span>对比场景</span>
+            <select id="view3-scenario" data-testid="view3-scenario" aria-label="视图三对比场景">
+              ${SCENARIO_IDS.map((id) => `<option value="${id}">${scenarioLabel(id)}</option>`).join('')}
+            </select>
+          </label>
+          <label class="settings-field">
+            <span>随机种子</span>
+            <input id="view3-seed" data-testid="view3-seed" type="number" min="0" step="1" value="42" aria-label="视图三随机种子" />
+          </label>
+        </div>
+        <div class="modal-footer-actions">
+          <button id="btn-v3-reset" data-testid="btn-v3-reset">加载并复位</button>
+          <button id="btn-done-v3-settings" type="button" class="primary">完成</button>
+        </div>
+      </div>
+    </div>
   </div>
 `;
 
@@ -288,6 +315,37 @@ export class CompareView {
         showGlobalToast(msg, 'warning');
       });
     });
+
+    // 对比设置弹窗开关
+    const v3Modal = mustEl('v3-settings-modal');
+    mustEl('btn-open-v3-settings').addEventListener('click', () => { v3Modal.hidden = false; });
+    mustEl('btn-close-v3-settings').addEventListener('click', () => { v3Modal.hidden = true; });
+    mustEl('btn-done-v3-settings').addEventListener('click', () => { v3Modal.hidden = true; });
+    v3Modal.addEventListener('click', (event) => {
+      if (event.target === v3Modal) v3Modal.hidden = true;
+    });
+    window.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !v3Modal.hidden) v3Modal.hidden = true;
+    });
+
+    // 曲线图 vs 对比明细表标签页切换
+    const tabCharts = mustEl('tab-v3-charts');
+    const tabTable = mustEl('tab-v3-table');
+    const paneCharts = mustEl('v3-pane-charts');
+    const paneTable = mustEl('v3-pane-table');
+    tabCharts.addEventListener('click', () => {
+      tabCharts.classList.add('active');
+      tabTable.classList.remove('active');
+      paneCharts.hidden = false;
+      paneTable.hidden = true;
+      this.drawCharts();
+    });
+    tabTable.addEventListener('click', () => {
+      tabTable.classList.add('active');
+      tabCharts.classList.remove('active');
+      paneTable.hidden = false;
+      paneCharts.hidden = true;
+    });
   }
 
   // 同步运行按钮文案（运行中 / 暂停中 / 已到终点可重新运行）、active 高亮类与 data-running 属性
@@ -313,6 +371,7 @@ export class CompareView {
     // 把校验后的场景与种子保存到实例字段，后续导出 CSV 配置摘要与文件名时直接使用
     this.scenarioId = scenarioId;
     this.seed = seed;
+    setText(mustEl('v3-cfg-summary'), `${leftPolicy} vs ${rightPolicy} · ${scenarioId} · seed=${seed}`);
 
     // 固定 8 核、RR 调度、开启后台守护，保证左右唯一变量是策略组；对比总时长取自该场景的 ScenarioPlan
     const cpuCount = 8;
@@ -430,8 +489,8 @@ export class CompareView {
     // 图 3 图例（OOM 用左右策略色，完成批次用紫/绿区分右轴序列）与图 4 图例（左右 Slab 归还）
     addItem('v3-legend-3', 'c3-lo', LEFT_COLOR, false, `${leftName} OOM`);
     addItem('v3-legend-3', 'c3-ro', RIGHT_COLOR, false, `${rightName} OOM`);
-    addItem('v3-legend-3', 'c3-lc', '#C084FC', false, '左完成批次');
-    addItem('v3-legend-3', 'c3-rc', '#34D399', false, '右完成批次');
+    addItem('v3-legend-3', 'c3-lc', '#7C3AED', false, '左完成批次');
+    addItem('v3-legend-3', 'c3-rc', '#059669', false, '右完成批次');
 
     addItem('v3-legend-4', 'c4-l', LEFT_COLOR, false, `${leftName} Slab 归还`);
     addItem('v3-legend-4', 'c4-r', RIGHT_COLOR, false, `${rightName} Slab 归还`);
@@ -597,8 +656,8 @@ export class CompareView {
       [
         { label: '左 OOM', color: LEFT_COLOR, axis: 'left', value: (p) => p.leftOom },
         { label: '右 OOM', color: RIGHT_COLOR, axis: 'left', value: (p) => p.rightOom },
-        { label: '左完成批次', color: '#C084FC', axis: 'right', value: (p) => p.leftCompleted },
-        { label: '右完成批次', color: '#34D399', axis: 'right', value: (p) => p.rightCompleted },
+        { label: '左完成批次', color: '#7C3AED', axis: 'right', value: (p) => p.leftCompleted },
+        { label: '右完成批次', color: '#059669', axis: 'right', value: (p) => p.rightCompleted },
       ],
       { xMax, leftUnit: '累计 OOM 次数', rightUnit: '完成任务/批次', leftMin: 0, rightMin: 0 },
     );

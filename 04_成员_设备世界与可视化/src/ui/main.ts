@@ -15,17 +15,17 @@ const SHELL_HTML = `
   <div class="app-shell" id="simos-shell">
     <header class="app-topbar">
       <div class="brand-block">
-        <span class="brand-title">SimOS 全形态操作系统仿真平台</span>
-        <span class="brand-sub">v2.5.5 · 寿命感知内存管理 · KLT / ULT / LWP / Fiber</span>
+        <span class="brand-title">SimOS</span>
+        <span class="brand-sub">操作系统仿真平台 v2.5.5</span>
       </div>
       <nav class="view-tabs" role="tablist" aria-label="三大仿真视图">
-        <button id="tab-view1" data-testid="tab-view1" role="tab" aria-selected="true" aria-controls="view1-root" class="active">① 全景仿真工作台</button>
-        <button id="tab-view2" data-testid="tab-view2" role="tab" aria-selected="false" aria-controls="view2-root">② 进程/线程形态与映射实验室</button>
-        <button id="tab-view3" data-testid="tab-view3" role="tab" aria-selected="false" aria-controls="view3-root">③ 对比分析与实验数据视图</button>
+        <button id="tab-view1" data-testid="tab-view1" role="tab" aria-selected="true" aria-controls="view1-root" class="active">① 工作台</button>
+        <button id="tab-view2" data-testid="tab-view2" role="tab" aria-selected="false" aria-controls="view2-root">② 线程实验室</button>
+        <button id="tab-view3" data-testid="tab-view3" role="tab" aria-selected="false" aria-controls="view3-root">③ 策略对比</button>
       </nav>
       <div class="topbar-right">
         <span class="platform-pill" id="platform-info">SimOS Desktop</span>
-        <button id="btn-selfcheck-top" type="button" title="与底部自检按钮完全相同的跨机一致性自检">🧪 一致性自检</button>
+        <button id="btn-selfcheck-top" type="button" title="跨机一致性自检">🧪 自检</button>
       </div>
     </header>
     <main class="view-host" id="view-host">

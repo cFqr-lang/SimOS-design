@@ -67,7 +67,7 @@ export function drawTimeChart<T>(
   // 重置变换矩阵为纯缩放，后续全部使用 CSS 像素坐标绘制。
   const ctx = get2dContext(canvas);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#0B1020';
+  ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, cssW, cssH);
 
   // 判断是否需要右侧纵轴：显式给出右轴单位或存在右轴序列时启用。
@@ -109,26 +109,26 @@ export function drawTimeChart<T>(
     const p = i / 4;
     // Canvas y 轴向下增长，因此用 1-p 让 p=0 落在底部。
     const y = padT + plotH * (1 - p);
-    ctx.strokeStyle = i === 0 ? '#334155' : '#1E293B';
+    ctx.strokeStyle = i === 0 ? '#94A3B8' : '#E2E8F0';
     ctx.beginPath();
     ctx.moveTo(padL, y);
     ctx.lineTo(padL + plotW, y);
     ctx.stroke();
     // 左轴刻度右对齐放在绘图区左侧。
-    ctx.fillStyle = '#94A3B8';
+    ctx.fillStyle = '#475569';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     ctx.fillText(formatTick(leftMin + safeLeftSpan * p), padL - 6, y);
     // 右轴刻度左对齐放在绘图区右侧。
     if (hasRight) {
-      ctx.fillStyle = '#94A3B8';
+      ctx.fillStyle = '#475569';
       ctx.textAlign = 'left';
       ctx.fillText(formatTick(rightMin + safeRightSpan * p), padL + plotW + 6, y);
     }
   }
 
   // 绘制底部 5 个横轴 tick 标签，首尾对齐方式微调以免越界。
-  ctx.fillStyle = '#64748B';
+  ctx.fillStyle = '#475569';
   ctx.textBaseline = 'top';
   for (let i = 0; i <= 4; i += 1) {
     const p = i / 4;
@@ -138,7 +138,7 @@ export function drawTimeChart<T>(
   }
   // 在图表左上角与右上角标注左右轴单位说明。
   ctx.textAlign = 'left';
-  ctx.fillStyle = '#94A3B8';
+  ctx.fillStyle = '#334155';
   ctx.textBaseline = 'alphabetic';
   ctx.fillText(`左轴: ${options.leftUnit}`, padL, 11);
   if (hasRight && options.rightUnit) {

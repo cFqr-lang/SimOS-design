@@ -115,12 +115,12 @@ function workloadRowHtml(spec: WorkloadRowSpec): string {
   </tr>`;
 }
 
-// 视图二静态骨架模板：顶部模型/参数工具栏、三层映射画布与实时指标卡、下方 16 流成本表与负载画像矩阵
-// 模板内两处循环插值仅生成固定四行成本占位行与七行负载占位行，其余标签与说明文本均保持静态不变
+// 视图二精简实验室骨架：简洁顶部操作条 + 三层映射图与指标卡 + 底部双标签页切换成本表与负载画像表；
+// 次级步进控制与静态载体数 N 收纳在 #v2-settings-modal 弹窗中。
 export const VIEW2_HTML = `
   <div class="lab-toolbar panel">
-    <span class="panel-title">线程模型映射实验室</span>
-    <label class="cfg-item">线程模型
+    <span class="panel-title">线程模型实验室</span>
+    <label class="cfg-item">模型
       <select id="lab-model-select" data-testid="lab-model-select" aria-label="实验室线程模型">
         <option value="KLT" selected>KLT（1:1 内核线程）</option>
         <option value="ULT">ULT（M:1 用户线程）</option>
@@ -128,20 +128,10 @@ export const VIEW2_HTML = `
         <option value="FIBER">FIBER（用户态协程）</option>
       </select>
     </label>
-    <label class="cfg-item">LWP 静态载体 N
-      <select id="lab-n-select" data-testid="lab-n-select" aria-label="LWP 载体数量 N">
-        <option value="1">N = 1</option>
-        <option value="2" selected>N = 2</option>
-        <option value="4">N = 4</option>
-        <option value="8">N = 8</option>
-      </select>
-    </label>
-    <button id="btn-lab-io-block" data-testid="btn-lab-io-block" class="lab-btn-io">让其中一个线程发起磁盘 I/O 阻塞</button>
-    <button id="btn-lab-run-pause" data-testid="btn-lab-run-pause">⏸ 暂停实验室</button>
-    <button id="btn-lab-step" type="button">单步 20 tick</button>
-    <button id="btn-lab-advance-600" type="button">推进 600 tick 看累计</button>
-    <button id="btn-lab-reset" data-testid="btn-lab-reset">重置实验室</button>
-    <button id="btn-lab-resample" data-testid="btn-lab-resample" class="primary">重新采样</button>
+    <button id="btn-lab-io-block" data-testid="btn-lab-io-block" class="lab-btn-io">发起磁盘 I/O 阻塞</button>
+    <button id="btn-lab-run-pause" data-testid="btn-lab-run-pause">⏸ 暂停</button>
+    <button id="btn-lab-reset" data-testid="btn-lab-reset">↻ 重置</button>
+    <button id="btn-open-v2-settings" type="button">⚙ 步进与参数</button>
     <span class="clock-chip">lab tick: <strong id="lab-tick">0</strong></span>
   </div>
 
@@ -149,7 +139,7 @@ export const VIEW2_HTML = `
     <div class="lab-top-grid">
       <section class="panel lab-graph-card">
         <div class="panel-header compact">
-          <h2>三层实时节点连线与执行流光图</h2>
+          <h2>三层映射与执行流光图</h2>
           <span id="lab-graph-caption" class="muted" style="font-size:11px">静态映射连线不迁移 · 光点沿活跃连线流动</span>
         </div>
         <div class="lab-graph-wrap">
@@ -158,91 +148,120 @@ export const VIEW2_HTML = `
       </section>
 
       <aside class="panel lab-metrics-card">
-        <div class="panel-header compact"><h2>阻塞实验实时指标</h2><span id="lab-io-badge" class="state-pill state-READY">未发起 I/O</span></div>
+        <div class="panel-header compact"><h2>阻塞实验指标</h2><span id="lab-io-badge" class="state-pill state-READY">未发起 I/O</span></div>
         <div class="lab-metric-grid">
-          <div class="lab-metric-box"><span>当前 BLOCKED KSE 数</span><strong id="lab-blocked-kse">0</strong></div>
-          <div class="lab-metric-box"><span>当前 BLOCKED UCB 数</span><strong id="lab-blocked-ucb">0</strong></div>
-          <div class="lab-metric-box"><span>当前连带停滞 UCB 数</span><strong id="lab-cascade-now">0</strong></div>
-          <div class="lab-metric-box"><span>连带阻塞 tick 累计</span><strong id="lab-cascade-ticks">0</strong></div>
-          <div class="lab-metric-box"><span>内核切换 contextSwitch</span><strong id="lab-k-switch">0</strong></div>
-          <div class="lab-metric-box"><span>用户态切换 ultSwitch</span><strong id="lab-u-switch">0</strong></div>
+          <div class="lab-metric-box"><span>BLOCKED KSE</span><strong id="lab-blocked-kse">0</strong></div>
+          <div class="lab-metric-box"><span>BLOCKED UCB</span><strong id="lab-blocked-ucb">0</strong></div>
+          <div class="lab-metric-box"><span>连带停滞 UCB</span><strong id="lab-cascade-now">0</strong></div>
+          <div class="lab-metric-box"><span>连带阻塞 tick</span><strong id="lab-cascade-ticks">0</strong></div>
+          <div class="lab-metric-box"><span>内核切换</span><strong id="lab-k-switch">0</strong></div>
+          <div class="lab-metric-box"><span>用户态切换</span><strong id="lab-u-switch">0</strong></div>
         </div>
         <div id="lab-verdict" class="lab-verdict" data-active="false" data-testid="lab-verdict">
-          <div id="lab-verdict-main">点击上方按钮，只让指定发起者执行阻塞磁盘 I/O，兄弟线程继续运行普通计算脚本。</div>
+          <div id="lab-verdict-main">点击上方“发起磁盘 I/O 阻塞”，观察兄弟执行流是否连带停滞。</div>
           <div id="lab-verdict-detail" class="muted" style="margin-top:4px;font-size:11px">KLT 4 线程 / ULT 4 UCB / LWP 16 UCB 静态绑定 N 个 LWP / FIBER 8 Fiber。</div>
         </div>
-        <p class="lab-note">说明：连带停滞按“宿主因某 UCB 内核阻塞而 BLOCKED，同载体其它 READY UCB 无法被调度”实时判定；连线静态绑定不因阻塞而迁移。</p>
       </aside>
     </div>
 
-    <div class="lab-bottom-grid">
-      <section class="panel">
-        <div class="panel-header compact">
-          <h2>固定 16 执行流成本对比表</h2>
-          <span class="muted" style="font-size:11px">KLT / ULT(M:1) / LWP(M:N) / FIBER</span>
+    <section class="panel lab-bottom-tabs">
+      <div class="panel-header compact">
+        <div class="subtab-bar inline">
+          <button id="tab-v2-cost" type="button" class="subtab-btn active">16 执行流成本对比</button>
+          <button id="tab-v2-workload" type="button" class="subtab-btn">全形态负载画像矩阵</button>
         </div>
-        <div class="table-wrap">
-          <table class="data-table" id="cost-table" data-testid="cost-table">
-            <colgroup><col style="width:21%"><col style="width:12%"><col style="width:12%"><col style="width:10%"><col style="width:24%"><col style="width:21%"></colgroup>
-            <thead>
-              <tr>
-                <th>承载方式</th>
-                <th>内核栈物理页片数</th>
-                <th>用户栈物理页片数</th>
-                <th>总栈片数</th>
-                <th>内核切换次数 vs 用户态切换次数</th>
-                <th>连带阻塞 tick (carrierBlockCascadeTicks)</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${MODELS.map((m) => {
-                const key = COST_KEYS[m];
-                const carrier = m === 'KLT' ? '1:1 KLT（16 KLT）' : m === 'ULT' ? 'M:1 ULT（16 UCB / 1 KSE）' : m === 'LWP' ? 'M:N LWP（16 UCB / 4 LWP）' : '协作 FIBER（16 Fiber / 1 KSE）';
-                return `<tr id="cost-row-${key}" data-cost-model="${m}">
-                  <td id="cost-${key}-carrier">${carrier}</td>
-                  <td id="cost-${key}-ks" class="mono">—</td>
-                  <td id="cost-${key}-us" class="mono">—</td>
-                  <td id="cost-${key}-total" class="mono">—</td>
-                  <td id="cost-${key}-switch" class="mono">—</td>
-                  <td id="cost-${key}-cascade" class="mono">—</td>
-                </tr>`;
-              }).join('')}
-            </tbody>
-          </table>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span id="workload-status" class="muted" style="font-size:11px">首次进入自动采样</span>
+          <button id="btn-workload-resample" type="button">重新采样</button>
         </div>
-        <div class="card-footnote" id="cost-footnote">
-          理论栈片基准：KLT 64/32（总 96），ULT(M:1) 4/32（总 36），LWP(M:N，基准 N=4) 16/32（总 48），FIBER 4/0（总 4）。栈片数由临时裸内核 <span class="mono">loadT1Fixture</span> 在 t=0 逐块读取 <span class="mono">pfns.length</span> 实测（KSE 与 UCB 用户栈块去重统计）。当前高亮行的切换/连带列取自上方实时实验室实测，其余行取自各模型固定 16 流发起者 I/O 400 tick 预实验缓存。
-        </div>
-      </section>
+      </div>
 
-      <section class="panel">
-        <div class="panel-header compact">
-          <h2>全形态负载运行矩阵（实测画像）</h2>
-          <div style="display:flex;align-items:center;gap:8px">
-            <span id="workload-status" class="muted" style="font-size:11px">首次进入本视图自动采样</span>
-            <button id="btn-workload-resample" type="button">重新采样</button>
+      <div id="v2-pane-cost" class="table-wrap">
+        <table class="data-table" id="cost-table" data-testid="cost-table">
+          <colgroup><col style="width:21%"><col style="width:12%"><col style="width:12%"><col style="width:10%"><col style="width:24%"><col style="width:21%"></colgroup>
+          <thead>
+            <tr>
+              <th>承载方式</th>
+              <th>内核栈页片</th>
+              <th>用户栈页片</th>
+              <th>总栈片</th>
+              <th>内核切换 vs 用户态切换</th>
+              <th>连带阻塞 tick</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${MODELS.map((m) => {
+              const key = COST_KEYS[m];
+              const carrier = m === 'KLT' ? '1:1 KLT（16 KLT）' : m === 'ULT' ? 'M:1 ULT（16 UCB / 1 KSE）' : m === 'LWP' ? 'M:N LWP（16 UCB / 4 LWP）' : '协作 FIBER（16 Fiber / 1 KSE）';
+              return `<tr id="cost-row-${key}" data-cost-model="${m}">
+                <td id="cost-${key}-carrier">${carrier}</td>
+                <td id="cost-${key}-ks" class="mono">—</td>
+                <td id="cost-${key}-us" class="mono">—</td>
+                <td id="cost-${key}-total" class="mono">—</td>
+                <td id="cost-${key}-switch" class="mono">—</td>
+                <td id="cost-${key}-cascade" class="mono">—</td>
+              </tr>`;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+
+      <div id="v2-pane-workload" class="table-wrap" hidden>
+        <table class="data-table" id="workload-table" data-testid="workload-table">
+          <colgroup><col style="width:16%"><col style="width:20%"><col style="width:12%"><col style="width:11%"><col style="width:11%"><col style="width:10%"><col style="width:8%"><col style="width:12%"></colgroup>
+          <thead>
+            <tr>
+              <th>负载类型</th>
+              <th>代表进程/线程</th>
+              <th>实现模型</th>
+              <th>磁盘阻塞比</th>
+              <th>网络阻塞比</th>
+              <th>平均 burst</th>
+              <th>持有页片</th>
+              <th>寿命推断</th>
+            </tr>
+          </thead>
+          <tbody>${WORKLOAD_SPECS.map(workloadRowHtml).join('')}</tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <!-- 视图二参数与步进弹窗 -->
+  <div id="v2-settings-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="v2-settings-title" hidden>
+    <div class="modal-card settings-modal-card">
+      <div class="modal-header">
+        <h3 id="v2-settings-title">实验室参数与步进控制</h3>
+        <button id="btn-close-v2-settings" class="modal-close" type="button" aria-label="关闭实验室设置">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="settings-section">
+          <div class="settings-section-title">LWP 静态载体配置</div>
+          <label class="settings-field">
+            <span>LWP 静态载体数 N</span>
+            <select id="lab-n-select" data-testid="lab-n-select" aria-label="LWP 载体数量 N">
+              <option value="1">N = 1</option>
+              <option value="2" selected>N = 2</option>
+              <option value="4">N = 4</option>
+              <option value="8">N = 8</option>
+            </select>
+          </label>
+        </div>
+        <div class="settings-section">
+          <div class="settings-section-title">步进与重采样</div>
+          <div class="control-row">
+            <button id="btn-lab-step" type="button">单步 20 tick</button>
+            <button id="btn-lab-advance-600" type="button">推进 600 tick 看累计</button>
+            <button id="btn-lab-resample" data-testid="btn-lab-resample" class="primary">重算全模型对比</button>
           </div>
         </div>
-        <div class="table-wrap">
-          <table class="data-table" id="workload-table" data-testid="workload-table">
-            <colgroup><col style="width:16%"><col style="width:20%"><col style="width:12%"><col style="width:11%"><col style="width:11%"><col style="width:10%"><col style="width:8%"><col style="width:12%"></colgroup>
-            <thead>
-              <tr>
-                <th>负载类型</th>
-                <th>代表进程/线程</th>
-                <th>实现模型</th>
-                <th>实测 diskIoBlockedPermille</th>
-                <th>实测 netBlockedPermille</th>
-                <th>平均 burst</th>
-                <th>持有页片数</th>
-                <th>寿命推断标签</th>
-              </tr>
-            </thead>
-            <tbody>${WORKLOAD_SPECS.map(workloadRowHtml).join('')}</tbody>
-          </table>
+        <p class="card-footnote" style="padding:8px 0 0">
+          连带停滞按“宿主因某 UCB 内核阻塞而 BLOCKED，同载体其它 READY UCB 无法被调度”实时判定；理论栈片基准：KLT 64/32（96）、ULT 4/32（36）、LWP N=4 16/32（48）、FIBER 4/0（4）。
+        </p>
+        <div class="modal-footer-actions">
+          <button id="btn-done-v2-settings" type="button" class="primary">完成</button>
         </div>
-        <div class="card-footnote">采样方式：独立 <span class="mono">workloadKernel</span>（seed=7、8 核、G4、无后台守护），7 类进程分别装载 <span class="mono">getWorkloadTemplate(kind)</span> 真实模板并步进 2000 tick；阻塞占比、平均 burst、寿命标签与存活块 PFN 集合全部来自策略画像与内存账本实测。注意：NET_SESSION 模板以长等 RECV 为主，disk 与 net 指标互不混淆。</div>
-      </section>
+      </div>
     </div>
   </div>
 `;
@@ -424,6 +443,36 @@ export class LabView {
     // 点击负载矩阵右上角“重新采样”：只重新采样七类真实负载画像，不改动上方实验室内核
     mustEl<HTMLButtonElement>('btn-workload-resample').addEventListener('click', () => {
       void this.sampleWorkloads();
+    });
+
+    // 视图二设置与步进弹窗开关
+    const v2Modal = mustEl('v2-settings-modal');
+    mustEl('btn-open-v2-settings').addEventListener('click', () => { v2Modal.hidden = false; });
+    mustEl('btn-close-v2-settings').addEventListener('click', () => { v2Modal.hidden = true; });
+    mustEl('btn-done-v2-settings').addEventListener('click', () => { v2Modal.hidden = true; });
+    v2Modal.addEventListener('click', (event) => {
+      if (event.target === v2Modal) v2Modal.hidden = true;
+    });
+    window.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !v2Modal.hidden) v2Modal.hidden = true;
+    });
+
+    // 底部双表格标签切换：16 流成本对比表 vs 全形态负载画像矩阵
+    const tabCost = mustEl('tab-v2-cost');
+    const tabWorkload = mustEl('tab-v2-workload');
+    const paneCost = mustEl('v2-pane-cost');
+    const paneWorkload = mustEl('v2-pane-workload');
+    tabCost.addEventListener('click', () => {
+      tabCost.classList.add('active');
+      tabWorkload.classList.remove('active');
+      paneCost.hidden = false;
+      paneWorkload.hidden = true;
+    });
+    tabWorkload.addEventListener('click', () => {
+      tabWorkload.classList.add('active');
+      tabCost.classList.remove('active');
+      paneWorkload.hidden = false;
+      paneCost.hidden = true;
     });
   }
 
@@ -733,7 +782,7 @@ export class LabView {
     }
     const ctx = get2dContext(canvas);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#0B1020';
+    ctx.fillStyle = '#F8FAFC';
     ctx.fillRect(0, 0, w, h);
 
     const { kses, ucbs, kseMap, cascadeNow } = this.collectLabStats();
@@ -755,14 +804,14 @@ export class LabView {
       ctx.fillText(title, 20, baselineY);
       const titleWidth = ctx.measureText(title).width;
       ctx.font = '10px "Microsoft YaHei", sans-serif';
-      ctx.fillStyle = '#94A3B8';
+      ctx.fillStyle = '#475569';
       ctx.fillText(subtitle, 20 + titleWidth + 10, baselineY);
     };
 
     // 绘制三层标题带：KLT 模式下特别注明用户层为虚线投影，中层标注 16KB 内核栈与 kernelDebtTicks 含义
-    drawBand(yU - 38, '上层：用户线程 UCB / Fiber', this.labModel === 'KLT' ? '（1:1 KLT 无独立 UCB：虚线框为用户流投影）' : `（${ucbs.length} 个用户执行流）`, '#38BDF8');
-    drawBand(yK - 49, '中层：内核实体 KSE / LWP', '（16KB 内核栈 4 片 · kernelDebtTicks）', '#10B981');
-    drawBand(Math.min(h - 4, yC + 32), '底层：虚拟 CPU 核', `（${this.labKernel.getConfig().cpuCount} 个虚拟核）`, '#F59E0B');
+    drawBand(yU - 38, '上层：用户线程 UCB / Fiber', this.labModel === 'KLT' ? '（1:1 KLT 无独立 UCB：虚线框为用户流投影）' : `（${ucbs.length} 个用户执行流）`, '#0284C7');
+    drawBand(yK - 49, '中层：内核实体 KSE / LWP', '（16KB 内核栈 4 片 · kernelDebtTicks）', '#059669');
+    drawBand(Math.min(h - 4, yC + 32), '底层：虚拟 CPU 核', `（${this.labKernel.getConfig().cpuCount} 个虚拟核）`, '#D97706');
 
     // 用户层节点（KLT 以用户执行流投影补齐三层视图）
     const userNodes: LabUserNode[] = ucbs.length > 0
@@ -831,14 +880,14 @@ export class LabView {
       const kse = kseMap.get(u.boundKseId);
       // 停滞判定：UCB 连带停滞、UCB 自身阻塞或宿主 KSE 阻塞均使连线停滞；停滞画虚线并停止流光点
       const stalled = u.cascade || u.state === 'BLOCKED' || kse?.state === 'BLOCKED';
-      const color = u.cascade ? 'rgba(248, 113, 113, 0.55)' : stalled ? 'rgba(148, 163, 184, 0.42)' : u.pseudo ? 'rgba(56, 189, 248, 0.45)' : 'rgba(52, 211, 153, 0.7)';
+      const color = u.cascade ? 'rgba(220, 38, 38, 0.65)' : stalled ? 'rgba(100, 116, 139, 0.5)' : u.pseudo ? 'rgba(2, 132, 199, 0.55)' : 'rgba(5, 150, 105, 0.72)';
       drawArrow(ctx, from.x, from.y + 19, to.x, to.y - to.h / 2 - 2, color, stalled || u.pseudo);
       if (!stalled) {
         // 未停滞连线按各自相位偏移插值计算流光点坐标并绘制小圆点，体现用户流活跃映射
         const p = (flowPhaseBase + userNodes.indexOf(u) * 0.11) % 1;
         const px = from.x + (to.x - from.x) * p;
         const py = (from.y + 19) + ((to.y - to.h / 2 - 2) - (from.y + 19)) * p;
-        ctx.fillStyle = u.pseudo ? '#38BDF8' : '#6EE7B7';
+        ctx.fillStyle = u.pseudo ? '#0284C7' : '#059669';
         ctx.beginPath();
         ctx.arc(px, py, 2.4, 0, Math.PI * 2);
         ctx.fill();
@@ -854,11 +903,11 @@ export class LabView {
       if (s.cpuId >= 0 && s.cpuId < cpuPos.length) {
         const target = cpuPos[s.cpuId]!;
         const active = s.state === 'RUNNING';
-        drawArrow(ctx, x1, y1, target.x, yCTop - 2, active ? 'rgba(16, 185, 129, 0.75)' : 'rgba(148, 163, 184, 0.45)', !active);
+        drawArrow(ctx, x1, y1, target.x, yCTop - 2, active ? 'rgba(5, 150, 105, 0.78)' : 'rgba(100, 116, 139, 0.45)', !active);
         if (active) {
           // 仅当 KSE 正处于 RUNNING 时在其到 CPU 的连线上绘制流动光点，相位与 KSE 编号错开避免重叠
           const p = (flowPhaseBase * 1.3 + s.kseId * 0.19) % 1;
-          ctx.fillStyle = '#34D399';
+          ctx.fillStyle = '#059669';
           ctx.beginPath();
           ctx.arc(x1 + (target.x - x1) * p, y1 + (yCTop - 2 - y1) * p, 2.6, 0, Math.PI * 2);
           ctx.fill();
@@ -887,33 +936,33 @@ export class LabView {
       const x = p.x - userBoxW / 2;
       const y = p.y - 19;
       roundRectPath(ctx, x, y, userBoxW, 38, 6);
-      // 用户节点底色按状态区分：连带停滞深红、自身阻塞灰蓝、正常或伪投影用淡绿/淡青
+      // 用户节点底色按状态区分：连带停滞浅红、自身阻塞浅灰、正常或伪投影用淡绿/淡蓝
       if (u.cascade) {
-        ctx.fillStyle = 'rgba(127, 29, 29, 0.42)';
+        ctx.fillStyle = '#FEE2E2';
       } else if (u.state === 'BLOCKED') {
-        ctx.fillStyle = '#334155';
+        ctx.fillStyle = '#E2E8F0';
       } else {
-        ctx.fillStyle = u.pseudo ? 'rgba(14, 116, 144, 0.18)' : 'rgba(16, 185, 129, 0.16)';
+        ctx.fillStyle = u.pseudo ? '#E0F2FE' : '#DCFCE7';
       }
       ctx.fill();
       // 用户节点描边样式：发起者亮蓝粗实线、连带停滞红边、KLT 伪投影用蓝色虚线框
-      ctx.strokeStyle = u.isInitiator ? '#38BDF8' : u.cascade ? '#F87171' : u.pseudo ? '#38BDF8' : '#2E4B68';
+      ctx.strokeStyle = u.isInitiator ? '#0284C7' : u.cascade ? '#DC2626' : u.pseudo ? '#0284C7' : '#10B981';
       ctx.lineWidth = u.isInitiator ? 2 : 1.2;
       ctx.setLineDash(u.pseudo ? [4, 3] : []);
       ctx.stroke();
       ctx.setLineDash([]);
 
-      ctx.fillStyle = '#F1F5F9';
+      ctx.fillStyle = '#0F172A';
       // 框内绘制节点编号与截断后的状态简述；窄框自动缩小字号，发起者额外在框上方标注“发起者”
       ctx.font = `${u.isInitiator ? '700' : '600'} ${userBoxW < 62 ? 9 : 10}px Consolas, "Microsoft YaHei", monospace`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(u.label, p.x, y + 12);
-      ctx.fillStyle = u.cascade ? '#FCA5A5' : u.state === 'BLOCKED' ? '#CBD5E1' : '#94A3B8';
+      ctx.fillStyle = u.cascade ? '#B91C1C' : '#475569';
       ctx.font = '9px "Microsoft YaHei", sans-serif';
       ctx.fillText(u.sub.slice(0, 10), p.x, y + 27);
       if (u.isInitiator) {
-        ctx.fillStyle = '#38BDF8';
+        ctx.fillStyle = '#0284C7';
         ctx.font = '8.5px "Microsoft YaHei", sans-serif';
         ctx.fillText('发起者', p.x, y - 5);
       }
@@ -925,12 +974,12 @@ export class LabView {
       const x = box.x - box.w / 2;
       const y = yKTop;
       roundRectPath(ctx, x, y, box.w, box.h, 6);
-      // KSE 框填色与描边随状态切换（阻塞灰蓝、运行绿、其它蓝），发起者宿主描边加粗高亮
+      // KSE 框填色与描边随状态切换（阻塞浅灰、运行淡绿、其它淡蓝），发起者宿主描边加粗高亮
       ctx.fillStyle = s.state === 'BLOCKED'
-        ? '#2E384D'
-        : s.state === 'RUNNING' ? 'rgba(16, 185, 129, 0.26)' : 'rgba(59, 130, 246, 0.2)';
+        ? '#E2E8F0'
+        : s.state === 'RUNNING' ? '#D1FAE5' : '#DBEAFE';
       ctx.fill();
-      ctx.strokeStyle = s.kseId === this.initiatorKseId && this.ioTriggered ? '#38BDF8' : s.state === 'BLOCKED' ? '#94A3B8' : s.state === 'RUNNING' ? '#10B981' : '#3B82F6';
+      ctx.strokeStyle = s.kseId === this.initiatorKseId && this.ioTriggered ? '#0284C7' : s.state === 'BLOCKED' ? '#94A3B8' : s.state === 'RUNNING' ? '#059669' : '#2563EB';
       ctx.lineWidth = s.kseId === this.initiatorKseId ? 2 : 1.4;
       ctx.stroke();
 
@@ -939,15 +988,15 @@ export class LabView {
       const stackPages = stackBlock ? stackBlock.pfns.length : 0;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = '#F8FAFC';
+      ctx.fillStyle = '#0F172A';
       ctx.font = '600 10.5px Consolas, "Microsoft YaHei", monospace';
       const kindTag = s.model === 'LWP' ? 'LWP' : s.model === 'PROCESS_MAIN' ? '宿主' : s.model;
       ctx.fillText(`${kindTag} KSE#${s.kseId}`, box.x, y + 12);
-      // 第二行显示内核栈片数与 kernelDebtTicks（欠账大于 0 时亮青色提示），第三行显示状态与阻塞原因
-      ctx.fillStyle = s.kernelDebtTicks > 0 ? '#7DD3FC' : '#CBD5E1';
+      // 第二行显示内核栈片数与 kernelDebtTicks（欠账大于 0 时亮蓝提示），第三行显示状态与阻塞原因
+      ctx.fillStyle = s.kernelDebtTicks > 0 ? '#0284C7' : '#334155';
       ctx.font = '9.5px "Microsoft YaHei", sans-serif';
       ctx.fillText(`栈${stackPages}片 · debt:${s.kernelDebtTicks}`, box.x, y + 26);
-      ctx.fillStyle = s.state === 'BLOCKED' ? '#E2E8F0' : '#94A3B8';
+      ctx.fillStyle = s.state === 'BLOCKED' ? '#475569' : '#334155';
       ctx.font = '9px "Microsoft YaHei", sans-serif';
       ctx.fillText(`${s.state}${s.state === 'BLOCKED' && s.blockReason ? '·' + s.blockReason : ''}`.slice(0, 19), box.x, y + 40);
     }
@@ -959,19 +1008,19 @@ export class LabView {
       const running = this.labKernel.threads.allKses().find((k) => k.cpuId === i && k.state === 'RUNNING');
       const x = p.x - p.w / 2;
       roundRectPath(ctx, x, yCTop, p.w, p.h, 6);
-      ctx.fillStyle = running ? 'rgba(245, 158, 11, 0.2)' : '#141D31';
+      ctx.fillStyle = running ? '#FEF3C7' : '#FFFFFF';
       ctx.fill();
-      ctx.strokeStyle = running ? '#F59E0B' : '#334155';
+      ctx.strokeStyle = running ? '#D97706' : '#CBD5E1';
       ctx.lineWidth = 1.3;
       ctx.stroke();
-      ctx.fillStyle = running ? '#FDE68A' : '#94A3B8';
+      ctx.fillStyle = running ? '#92400E' : '#475569';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.font = '600 11px "Microsoft YaHei", Consolas, sans-serif';
       // CPU 框首行显示核编号与占用 KSE 编号（或空闲），第二行显示占用者的线程模型与 PID
       ctx.fillText(running ? `核${i} · KSE#${running.kseId}` : `虚拟核${i} · 空闲`, p.x, yCTop + 13);
       ctx.font = '9.5px "Microsoft YaHei", sans-serif';
-      ctx.fillStyle = '#94A3B8';
+      ctx.fillStyle = running ? '#78350F' : '#64748B';
       ctx.fillText(running ? `${running.model} / PID ${running.pid}` : 'CPU IDLE', p.x, yCTop + 27);
     }
 

@@ -7,7 +7,7 @@ import { getScenarioName } from '../world/scenarios';
 import { SITE_S4_FAST, SITE_S4_SLOW, SITE_S6_BIZ } from '../world/templates';
 import type { ContextDebugInfo } from '../core/policy/engine';
 import {
-  BEHAVIOR_TAG_TEXT, LIFE_CLASS_TEXT, REASON_EXPLAIN, ROLE_TEXT, STATE_TEXT,
+  BEHAVIOR_TAG_TEXT, LIFE_CLASS_TEXT, REASON_EXPLAIN, STATE_TEXT,
   blockReasonText, buildCsv, el, mustEl, permilleDual, permilleToPercent,
   saveTextContent, setText, setWidthPercent, showGlobalToast,
 } from './native_api';
@@ -17,70 +17,40 @@ import {
   drawMatrix, getMatrixGeometry, pfnAtCanvasPoint, prepareSquareCanvas,
 } from './matrixCanvas';
 
-// 视图一静态页面骨架：顶部配置栏、多核 CPU 条、全局指标条、份额条、三栏工作区与底部控制区；
-// 模板字符串内部保持原样，动态数据由各 update/draw 方法按 id 精准填充。
+// 视图一精简工作台骨架：单行主控条 + 紧凑状态/份额条 + 宽松三栏工作区；
+// 二级参数配置与在线激励/快进收纳到模态弹窗中，右侧决策流与寿命推断采用标签页切换避免拥挤。
 export const VIEW1_HTML = `
   <div class="config-bar panel-thin" id="v1-config-bar">
-    <label class="cfg-item">场景
-      <select id="cfg-scenario" data-testid="cfg-scenario" aria-label="仿真场景"></select>
-    </label>
-    <label class="cfg-item">种子
-      <input id="cfg-seed" data-testid="cfg-seed" type="number" min="0" step="1" value="42" aria-label="随机种子" />
-    </label>
-    <label class="cfg-item">策略
-      <select id="cfg-policy" data-testid="cfg-policy" aria-label="策略组"></select>
-    </label>
-    <label class="cfg-item">调度
-      <select id="cfg-sched" data-testid="cfg-sched" aria-label="调度算法">
-        <option value="RR">RR 时间片轮转</option>
-        <option value="PRIORITY">PRIORITY 优先级</option>
-      </select>
-    </label>
-    <label class="cfg-item">虚拟 CPU
-      <select id="cfg-cpu" data-testid="cfg-cpu" aria-label="虚拟 CPU 核数">
-        <option value="1">1 核</option>
-        <option value="2">2 核</option>
-        <option value="4">4 核</option>
-        <option value="8" selected>8 核</option>
-      </select>
-    </label>
-    <label class="cfg-item">寿命区 K
-      <select id="cfg-k" data-testid="cfg-k" aria-label="寿命区数 K">
-        <option value="3" selected>3 区</option>
-        <option value="2">2 区</option>
-        <option value="5">5 区</option>
-      </select>
-    </label>
-    <button id="btn-reset-load" data-testid="btn-reset-load" class="primary">复位加载</button>
-    <span class="clock-chip">tick: <strong id="v1-tick" data-testid="v1-tick">0</strong></span>
+    <span id="v1-cfg-summary" class="cfg-summary-pill mono" title="当前仿真配置">S1 · G4_OURS · K=3 · RR · 8核 · seed=42</span>
+    <button id="btn-open-v1-settings" type="button" class="primary">⚙ 参数设置</button>
+    <button id="btn-reset-load" data-testid="btn-reset-load">↻ 复位</button>
+    <span class="toolbar-sep"></span>
+    <button id="btn-run-pause" data-testid="btn-run-pause" class="primary">⏸ 暂停</button>
+    <button id="btn-step-10" data-testid="btn-step-10">⏭ 单步 10</button>
+    <button id="btn-open-v1-actions" type="button">⚡ 快进与激励 <span id="v1-speed-badge" class="badge-mini">1x</span></button>
+    <span id="ff-progress-track" class="ff-progress-inline" hidden>
+      <span class="bar-track" style="display:inline-block"><div id="ff-progress-bar" class="bar-fill fill-accent"></div></span>
+      <span id="ff-progress-text" class="muted" style="font-size:11px"></span>
+    </span>
     <span id="cfg-toast" class="cfg-toast" role="status"></span>
+    <span class="clock-chip">tick: <strong id="v1-tick" data-testid="v1-tick">0</strong></span>
   </div>
-
-  <section class="cpu-panel panel" aria-label="多核 CPU 运行条">
-    <div class="cpu-topline">
-      <span class="panel-title">多核 CPU 运行条 <span class="muted">（KSE / 内核债务 / 整理状态）</span></span>
-      <span id="compact-status" data-active="false">内核整理累计 CPU 成本: 0 tick</span>
-    </div>
-    <div id="cpu-slots" class="cpu-slots"></div>
-  </section>
-
-  <section class="metrics-strip panel-thin" id="v1-metrics-strip" aria-label="全局指标条">
-    <div class="metric-chip">公共池剩余片<strong id="m-freepool">4096 / 4096</strong></div>
-    <div class="metric-chip">准入率<strong id="m-admission">100.0%</strong></div>
-    <div class="metric-chip">正常释放块<strong id="m-freed">0</strong></div>
-    <div class="metric-chip">半满页比<strong id="m-retained">0.0%</strong></div>
-    <div class="metric-chip">OOM<strong id="m-oom">0</strong></div>
-    <span id="abnormal-lock-badge" data-testid="abnormal-lock-badge" class="alarm-badge" hidden>持锁异常退出: 0</span>
-  </section>
 
   <section class="share-panel panel" aria-label="动态份额伸缩条">
     <div class="share-head">
-      <span>★ 动态份额伸缩条（双栈计数投影，总长严格代表 totalFrames，0 片寿命区宽度缩为 0）</span>
-      <span id="share-check-badge" class="sum-badge">Σ=4096</span>
+      <span>动态内存份额条</span>
+      <div class="share-head-right">
+        <span id="share-check-badge" class="sum-badge">Σ=4096</span>
+        <details class="reason-details">
+          <summary>图例</summary>
+          <div class="reason-popover share-popover">
+            <div id="share-legend" class="share-legend"></div>
+            <div id="share-projection" class="share-projection"></div>
+          </div>
+        </details>
+      </div>
     </div>
     <div id="share-bar" class="share-bar" data-testid="share-bar"></div>
-    <div id="share-legend" class="share-legend"></div>
-    <div id="share-projection" class="share-projection"></div>
   </section>
 
   <div class="workbench-grid">
@@ -90,7 +60,7 @@ export const VIEW1_HTML = `
         <span id="proc-count-label" class="muted" style="font-size:11px"></span>
       </div>
       <div class="side-toolbar">
-        <input id="proc-filter" data-testid="proc-filter" type="search" placeholder="按 PID / 程序名过滤（不打断输入）" aria-label="过滤进程" />
+        <input id="proc-filter" data-testid="proc-filter" type="search" placeholder="过滤 PID / 程序名" aria-label="过滤进程" />
         <button id="btn-proc-expand-all" type="button" title="展开/折叠当前显示的进程">展开</button>
       </div>
       <div id="process-tree" class="process-tree" data-testid="process-tree"></div>
@@ -99,22 +69,27 @@ export const VIEW1_HTML = `
     <section class="panel matrix-panel" aria-label="物理页片染色矩阵">
       <div class="panel-header compact">
         <div class="matrix-header-left">
-          <h2>64×64 物理页片染色矩阵</h2>
+          <h2>64×64 物理页片矩阵</h2>
           <span id="matrix-mode-label" class="muted" style="font-size:11px">ZONES</span>
         </div>
         <div class="matrix-header-right">
           <span id="matrix-zoom-label">缩放 1.0×</span>
-          <button id="btn-matrix-reset-view" type="button" title="恢复 1x 无平移">复位视图</button>
+          <button id="btn-matrix-reset-view" type="button" title="恢复 1x 无平移">复位</button>
+          <details class="reason-details">
+            <summary>图例</summary>
+            <div class="reason-popover matrix-legend-popover">
+              <div class="matrix-legend">
+                <span class="legend-chip"><i class="swatch swatch-free"></i>FreePool 深灰</span>
+                <span id="matrix-zone-legend" style="display:inline-flex;flex-wrap:wrap;gap:4px 9px"></span>
+                <span class="legend-chip"><i class="swatch swatch-global"></i>owner=-2 灰蓝</span>
+                <span class="legend-chip"><i class="swatch swatch-stack"></i>内核栈斜线</span>
+                <span class="legend-chip"><i class="swatch swatch-dma"></i>DMA 红点</span>
+                <span class="legend-chip"><i class="swatch swatch-shared"></i>共享页框</span>
+                <span class="muted">滚轮缩放 · 拖拽平移 · 双击复位 · 点击查看页片详情</span>
+              </div>
+            </div>
+          </details>
         </div>
-      </div>
-      <div class="matrix-legend">
-        <span class="legend-chip"><i class="swatch swatch-free"></i>FreePool 深灰</span>
-        <span id="matrix-zone-legend" style="display:inline-flex;flex-wrap:wrap;gap:4px 9px"></span>
-        <span class="legend-chip"><i class="swatch swatch-global"></i>owner=-2 灰蓝</span>
-        <span class="legend-chip"><i class="swatch swatch-stack"></i>内核栈斜线</span>
-        <span class="legend-chip"><i class="swatch swatch-dma"></i>DMA 红点</span>
-        <span class="legend-chip"><i class="swatch swatch-shared"></i>共享页框</span>
-        <span class="muted">滚轮缩放 · 拖拽平移 · 双击复位 · 点击详情</span>
       </div>
       <div id="matrix-stage" class="matrix-stage">
         <canvas id="memory-matrix" data-testid="memory-matrix" width="600" height="600" tabindex="0" aria-label="4096 物理页片矩阵" data-hover-pfn=""></canvas>
@@ -131,20 +106,25 @@ export const VIEW1_HTML = `
     </section>
 
     <aside class="panel side-panel insight-panel" aria-label="内核洞察">
-      <div class="insight-block decision-block">
+      <div class="subtab-bar">
+        <button id="tab-v1-decisions" type="button" class="subtab-btn active">① 主观决策流</button>
+        <button id="tab-v1-life" type="button" class="subtab-btn">② 生命周期推断</button>
+      </div>
+
+      <div id="v1-pane-decisions" class="insight-block decision-block">
         <div class="panel-header compact">
-          <h2>① 主观决策旁白流</h2>
+          <span class="muted" style="font-size:11px">最近内核分配原因与去向</span>
           <details class="reason-details" id="reason-details">
-            <summary>reasonCode 图例</summary>
+            <summary>reasonCode 说明</summary>
             <div class="reason-popover" id="reason-popover"></div>
           </details>
         </div>
         <div id="decision-list" class="decision-list" data-testid="decision-list"></div>
       </div>
 
-      <div class="insight-block life-block" id="life-panel">
+      <div id="v1-pane-life" class="insight-block life-block" hidden>
         <div class="panel-header compact">
-          <h2>② 生命周期推断面板</h2>
+          <span class="muted" style="font-size:11px">在线寿命画像推断</span>
           <span id="life-sample-total" class="muted" style="font-size:10.5px"></span>
         </div>
         <div class="life-controls">
@@ -156,7 +136,7 @@ export const VIEW1_HTML = `
             <button type="button" id="btn-life-s6-biz">S6 biz_buf@N0</button>
           </div>
         </div>
-        <div class="life-body">
+        <div class="life-body" id="life-panel">
           <div id="life-active-site" class="mono life-site">—</div>
           <div class="badge-row">
             <span id="life-behavior-badge" class="tag-badge">行为标签: —</span>
@@ -184,51 +164,131 @@ export const VIEW1_HTML = `
             <div class="prob-label"><span>滑窗样本数 windowSamples / 32</span><strong id="life-window-text">0 / 32</strong></div>
             <div class="bar-track"><div id="life-window-bar" class="bar-fill fill-accent"></div></div>
           </div>
-          <div class="life-tip">提示：S6 相位切换请选 <span class="mono">biz_buf@N0</span>（或点上方按钮），S4 快慢通道可对照 <span class="mono">ctx_fast</span> / <span class="mono">ctx_slow</span>。刚启动无样本时显示先验分布。</div>
         </div>
       </div>
     </aside>
   </div>
 
-  <section class="bottom-controls panel" aria-label="仿真控制与在线激励">
-    <div class="control-row">
-      <button id="btn-run-pause" data-testid="btn-run-pause" class="primary">⏸ 暂停</button>
-      <button id="btn-step-10" data-testid="btn-step-10">⏭ 单步 10 tick</button>
-      <div class="speed-group" role="group" aria-label="倍速选择">
-        <span class="muted" style="padding:0 4px">倍速</span>
-        <button id="speed-05" data-testid="speed-05" data-speed="0.5">0.5x</button>
-        <button id="speed-1" data-testid="speed-1" data-speed="1" class="speed-active">1x</button>
-        <button id="speed-2" data-testid="speed-2" data-speed="2">2x</button>
-        <button id="speed-5" data-testid="speed-5" data-speed="5">5x</button>
-      </div>
-      <div class="ff-group">
-        <input id="ff-target-input" data-testid="ff-target-input" type="number" min="0" step="100" value="5000" aria-label="预跑快进目标 tick" />
-        <button id="btn-fast-forward" data-testid="btn-fast-forward" class="primary">⏩ 预跑快进到 tick</button>
-        <button id="btn-ff-4950" type="button" title="S6 第一次相位切换 5000 前夕">预跑 4950</button>
-        <button id="btn-ff-7900" type="button" title="S6 首轮默认预跑目标 7900">预跑 7900</button>
-      </div>
-      <span id="ff-progress-track" class="ff-progress-inline" hidden>
-        <span class="bar-track" style="display:inline-block"><div id="ff-progress-bar" class="bar-fill fill-accent"></div></span>
-        <span id="ff-progress-text" class="muted" style="font-size:11px"></span>
-      </span>
-      <button id="btn-manual-compact" data-testid="btn-manual-compact">🧹 手动半满页合并腾空</button>
-    </div>
-    <div class="control-row">
-      <label class="slider-control">外部任务到达速率
-        <input id="slider-arrival-rate" data-testid="slider-arrival-rate" type="range" min="200" max="3000" step="100" value="1000" />
-        <strong id="arrival-rate-label">1.0x</strong>
-      </label>
-      <label class="slider-control" title="默认 1000‰ 不额外缩放；调节后激活在线寿命比例注入">负载寿命比例（调后激活）
-        <input id="slider-life-ratio" data-testid="slider-life-ratio" type="range" min="0" max="1000" step="50" value="1000" />
-        <strong id="life-ratio-label">1000‰</strong>
-      </label>
-      <button id="btn-inject-burst" data-testid="btn-inject-burst">⚡ 注入短寿洪峰</button>
-      <button id="btn-inject-unknown" data-testid="btn-inject-unknown">🆕 注入未知新程序</button>
-      <button id="btn-inject-disk" data-testid="btn-inject-disk">💾 触发磁盘高负载</button>
-      <button id="btn-selfcheck" data-testid="btn-selfcheck" class="accent-strong">🧪 跨机一致性自检</button>
-      <span id="v1-inline-toast" class="inline-toast" role="status"></span>
-    </div>
+  <section class="metrics-strip panel-thin" id="v1-metrics-strip" aria-label="全局指标条">
+    <div class="metric-chip">FreePool<strong id="m-freepool">4096 / 4096</strong></div>
+    <div class="metric-chip">准入率<strong id="m-admission">100.0%</strong></div>
+    <div class="metric-chip">释放块<strong id="m-freed">0</strong></div>
+    <div class="metric-chip">半满页比<strong id="m-retained">0.0%</strong></div>
+    <div class="metric-chip">OOM<strong id="m-oom">0</strong></div>
+    <span id="abnormal-lock-badge" data-testid="abnormal-lock-badge" class="alarm-badge" hidden>持锁异常退出: 0</span>
   </section>
+
+  <!-- 弹窗 1：仿真核心参数设置 -->
+  <div id="v1-settings-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="v1-settings-title" hidden>
+    <div class="modal-card settings-modal-card">
+      <div class="modal-header">
+        <h3 id="v1-settings-title">仿真参数设置</h3>
+        <button id="btn-close-v1-settings" class="modal-close" type="button" aria-label="关闭设置">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="settings-grid">
+          <label class="settings-field">
+            <span>仿真场景</span>
+            <select id="cfg-scenario" data-testid="cfg-scenario" aria-label="仿真场景"></select>
+          </label>
+          <label class="settings-field">
+            <span>随机种子</span>
+            <input id="cfg-seed" data-testid="cfg-seed" type="number" min="0" step="1" value="42" aria-label="随机种子" />
+          </label>
+          <label class="settings-field">
+            <span>内存分配策略</span>
+            <select id="cfg-policy" data-testid="cfg-policy" aria-label="策略组"></select>
+          </label>
+          <label class="settings-field">
+            <span>CPU 调度算法</span>
+            <select id="cfg-sched" data-testid="cfg-sched" aria-label="调度算法">
+              <option value="RR">RR 时间片轮转</option>
+              <option value="PRIORITY">PRIORITY 优先级</option>
+            </select>
+          </label>
+          <label class="settings-field">
+            <span>虚拟 CPU 核数</span>
+            <select id="cfg-cpu" data-testid="cfg-cpu" aria-label="虚拟 CPU 核数">
+              <option value="1">1 核</option>
+              <option value="2">2 核</option>
+              <option value="4">4 核</option>
+              <option value="8" selected>8 核</option>
+            </select>
+          </label>
+          <label class="settings-field">
+            <span>寿命区数 K</span>
+            <select id="cfg-k" data-testid="cfg-k" aria-label="寿命区数 K">
+              <option value="3" selected>3 区</option>
+              <option value="2">2 区</option>
+              <option value="5">5 区</option>
+            </select>
+          </label>
+        </div>
+        <p class="card-footnote" style="padding:10px 0 0">修改任意选项会立即按新参数复位并重新装载场景，也可点击下方“完成”返回工作台。</p>
+        <div class="modal-footer-actions">
+          <button id="btn-done-v1-settings" type="button" class="primary">完成</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 2：倍速、预跑快进与在线激励注入 -->
+  <div id="v1-actions-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="v1-actions-title" hidden>
+    <div class="modal-card settings-modal-card">
+      <div class="modal-header">
+        <h3 id="v1-actions-title">运行倍速、预跑快进与在线激励</h3>
+        <button id="btn-close-v1-actions" class="modal-close" type="button" aria-label="关闭控制弹窗">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="settings-section">
+          <div class="settings-section-title">运行倍速与内存整理</div>
+          <div class="control-row">
+            <div class="speed-group" role="group" aria-label="倍速选择">
+              <span class="muted" style="padding:0 4px">倍速</span>
+              <button id="speed-05" data-testid="speed-05" data-speed="0.5">0.5x</button>
+              <button id="speed-1" data-testid="speed-1" data-speed="1" class="speed-active">1x</button>
+              <button id="speed-2" data-testid="speed-2" data-speed="2">2x</button>
+              <button id="speed-5" data-testid="speed-5" data-speed="5">5x</button>
+            </div>
+            <button id="btn-manual-compact" data-testid="btn-manual-compact">🧹 手动半满页合并腾空</button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section-title">异步预跑快进</div>
+          <div class="control-row">
+            <div class="ff-group">
+              <input id="ff-target-input" data-testid="ff-target-input" type="number" min="0" step="100" value="5000" aria-label="预跑快进目标 tick" />
+              <button id="btn-fast-forward" data-testid="btn-fast-forward" class="primary">⏩ 快进到 tick</button>
+              <button id="btn-ff-4950" type="button" title="S6 第一次相位切换 5000 前夕">4950</button>
+              <button id="btn-ff-7900" type="button" title="S6 首轮默认预跑目标 7900">7900</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section-title">在线负载调节与动态激励注入</div>
+          <div class="settings-sliders">
+            <label class="slider-control">外部任务到达速率
+              <input id="slider-arrival-rate" data-testid="slider-arrival-rate" type="range" min="200" max="3000" step="100" value="1000" />
+              <strong id="arrival-rate-label">1.0x</strong>
+            </label>
+            <label class="slider-control" title="默认 1000‰ 不额外缩放；调节后激活在线寿命比例注入">负载寿命比例（调后激活）
+              <input id="slider-life-ratio" data-testid="slider-life-ratio" type="range" min="0" max="1000" step="50" value="1000" />
+              <strong id="life-ratio-label">1000‰</strong>
+            </label>
+          </div>
+          <div class="control-row" style="margin-top:8px">
+            <button id="btn-inject-burst" data-testid="btn-inject-burst">⚡ 注入短寿洪峰</button>
+            <button id="btn-inject-unknown" data-testid="btn-inject-unknown">🆕 注入未知新程序</button>
+            <button id="btn-inject-disk" data-testid="btn-inject-disk">💾 触发磁盘高负载</button>
+            <button id="btn-selfcheck" data-testid="btn-selfcheck" class="accent-strong">🧪 一致性自检</button>
+          </div>
+          <div id="v1-inline-toast" class="inline-toast" role="status" style="margin-top:8px;margin-left:0"></div>
+        </div>
+      </div>
+    </div>
+  </div>
 `;
 
 // 进程树中单个进程分组节点的 DOM 引用与签名缓存，用于增量复用节点避免闪烁。
@@ -302,11 +362,9 @@ export class WorkbenchView {
   private blockCache = new Map<number, number[]>();
   // 弱引用集合记录已消费的最近事件对象，防止跨帧重复播放动效。
   private consumedEvents = new WeakSet<object>();
-  private compactBannerUntilTs = 0;
 
-  // 进程树与 CPU 卡片缓存，以及寿命上下文下拉框签名缓存。
+  // 进程树缓存，以及寿命上下文下拉框签名缓存。
   private procGroups = new Map<number, ProcGroupRefs>();
-  private cpuCards = new Map<number, { root: HTMLDivElement; headLeft: HTMLSpanElement; headRight: HTMLSpanElement; sub: HTMLDivElement; debt: HTMLDivElement }>();
   private selectedLifeSite = '__latest__';
   private lifeOptionSig = '';
   private decisionListSig = '';
@@ -359,8 +417,9 @@ export class WorkbenchView {
       window.dispatchEvent(new CustomEvent('simos-open-selfcheck'));
     });
 
-    // 同步运行按钮初态并立即拉取一次快照渲染首屏。
+    // 同步运行按钮初态、顶部配置摘要并立即拉取一次快照渲染首屏。
     this.updateRunButton();
+    this.updateConfigSummary();
     this.refreshNow();
     // 预热块位置缓存，供后续 FREE 事件在块对象删除后反查原 PFN。
     for (const b of this.kernel.memory.getAllBlocks()) {
@@ -551,7 +610,44 @@ export class WorkbenchView {
       if (event.target === mustEl('page-modal')) this.closePageModal();
     });
     window.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !mustEl('page-modal').hidden) this.closePageModal();
+      if (event.key !== 'Escape') return;
+      if (!mustEl('page-modal').hidden) this.closePageModal();
+      if (!mustEl('v1-settings-modal').hidden) mustEl('v1-settings-modal').hidden = true;
+      if (!mustEl('v1-actions-modal').hidden) mustEl('v1-actions-modal').hidden = true;
+    });
+
+    // “参数设置”与“快进与激励”弹窗开关及 ESC/遮罩关闭
+    const settingsModal = mustEl('v1-settings-modal');
+    const actionsModal = mustEl('v1-actions-modal');
+    mustEl('btn-open-v1-settings').addEventListener('click', () => { settingsModal.hidden = false; });
+    mustEl('btn-close-v1-settings').addEventListener('click', () => { settingsModal.hidden = true; });
+    mustEl('btn-done-v1-settings').addEventListener('click', () => { settingsModal.hidden = true; });
+    settingsModal.addEventListener('click', (event) => {
+      if (event.target === settingsModal) settingsModal.hidden = true;
+    });
+
+    mustEl('btn-open-v1-actions').addEventListener('click', () => { actionsModal.hidden = false; });
+    mustEl('btn-close-v1-actions').addEventListener('click', () => { actionsModal.hidden = true; });
+    actionsModal.addEventListener('click', (event) => {
+      if (event.target === actionsModal) actionsModal.hidden = true;
+    });
+
+    // 右栏洞察区标签页切换：主观决策流 vs 生命周期推断
+    const tabDec = mustEl('tab-v1-decisions');
+    const tabLife = mustEl('tab-v1-life');
+    const paneDec = mustEl('v1-pane-decisions');
+    const paneLife = mustEl('v1-pane-life');
+    tabDec.addEventListener('click', () => {
+      tabDec.classList.add('active');
+      tabLife.classList.remove('active');
+      paneDec.hidden = false;
+      paneLife.hidden = true;
+    });
+    tabLife.addEventListener('click', () => {
+      tabLife.classList.add('active');
+      tabDec.classList.remove('active');
+      paneLife.hidden = false;
+      paneDec.hidden = true;
     });
 
     // 寿命上下文下拉框 change：记录选中的 allocSiteId（空值回到自动跟随最新），再刷新寿命面板。
@@ -565,6 +661,15 @@ export class WorkbenchView {
     mustEl<HTMLButtonElement>('btn-life-s4-fast').addEventListener('click', () => this.selectLifeSite(SITE_S4_FAST));
     mustEl<HTMLButtonElement>('btn-life-s4-slow').addEventListener('click', () => this.selectLifeSite(SITE_S4_SLOW));
     mustEl<HTMLButtonElement>('btn-life-s6-biz').addEventListener('click', () => this.selectLifeSite(SITE_S6_BIZ));
+  }
+
+  // 刷新顶部配置摘要胶囊文案，方便弹窗关闭后一眼看清当前场景与策略
+  private updateConfigSummary(): void {
+    const cfg = this.readConfigValues();
+    setText(
+      mustEl('v1-cfg-summary'),
+      `${cfg.scenarioId} · ${cfg.policyGroup} · K=${cfg.kConfig} · ${cfg.schedulerAlgorithm} · ${cfg.cpuCount}核 · seed=${cfg.rootSeed}`,
+    );
   }
 
   // 程序化切换寿命观察上下文：强制刷新下拉选项（确保目标站点已存在），同步选中值并立即重绘。
@@ -912,13 +1017,14 @@ export class WorkbenchView {
     btn.dataset.running = this.isRunning ? 'true' : 'false';
   }
 
-  // 设置仿真倍速，并刷新四个倍速按钮的选中高亮类。
+  // 设置仿真倍速，并刷新四个倍速按钮及顶部倍速徽标的选中状态。
   setSpeed(speed: number): void {
     this.speed = speed;
     for (const id of ['speed-05', 'speed-1', 'speed-2', 'speed-5']) {
       const btn = mustEl<HTMLButtonElement>(id);
       btn.classList.toggle('speed-active', Number(btn.dataset.speed) === speed);
     }
+    setText(mustEl('v1-speed-badge'), SPEED_LABEL[speed] ?? `${speed}x`);
   }
 
   // 单步推进指定 tick（默认 10）：先暂停连续运行并清空 tick 积累欠账，再步进并强制刷新界面。
@@ -974,7 +1080,8 @@ export class WorkbenchView {
       if (!b.freed) this.blockCache.set(b.blockId, b.pfns.slice());
     }
     for (const refs of this.procGroups.values()) refs.lastSig = '';
-    this.showCfgToast(`${reason}：${cfg.scenarioId} · ${cfg.policyGroup} · K=${cfg.kConfig} · ${cfg.cpuCount}核 · seed=${cfg.rootSeed}`);
+    this.updateConfigSummary();
+    this.showCfgToast(`${reason}：${cfg.scenarioId} · ${cfg.policyGroup}`);
     this.refreshNow();
   }
 
@@ -1077,8 +1184,7 @@ export class WorkbenchView {
     this.currentSnap = snap;
     setText(mustEl('v1-tick'), String(snap.tick));
 
-    // 高频轻量面板每次快照都更新：CPU 条、全局指标条、动态份额条与模式标签。
-    this.updateCpuStrip(snap);
+    // 高频轻量面板每次快照都更新：全局指标条、动态份额条与模式标签。
     this.updateMetricsStrip(snap);
     this.shareRenderer.update(
       snap.memory.layoutMode,
@@ -1161,11 +1267,10 @@ export class WorkbenchView {
     // 深拷贝当前 zoneIndex 作为下一帧比较基线。
     this.prevZoneIndex = new Uint8Array(curZ);
 
-    // 累计搬移槽数增加说明内核刚执行了半满页合并：按增量生成整理流线并把整理横幅延长 3.2 秒。
+    // 累计搬移槽数增加说明内核刚执行了半满页合并：按增量生成整理流线。
     const moved = snap.metrics.movedSlots;
     if (moved > prevMoved) {
       this.spawnCompactFlows(moved - prevMoved);
-      this.compactBannerUntilTs = ts + 3200;
     }
     this.prevMovedSlots = moved;
 
@@ -1220,75 +1325,7 @@ export class WorkbenchView {
     });
   }
 
-  // 刷新多核 CPU 运行条：增量复用每个核的卡片节点，只更新类名与文字，最后稳定按核号排序。
-  private updateCpuStrip(snap: ReturnType<Kernel['snapshot']>): void {
-    const host = mustEl('cpu-slots');
-    // 建立 kseId -> KSE 索引映射方便按槽位反查当前在核执行体。
-    const kseMap = new Map<number, (typeof snap.kses)[number]>();
-    for (const k of snap.kses) kseMap.set(k.kseId, k);
-    const activeIds = new Set<number>();
-    for (const slot of snap.cpuSlots) {
-      activeIds.add(slot.cpuId);
-      let card = this.cpuCards.get(slot.cpuId);
-      // 首次见到该核号时创建卡片骨架并缓存引用，后续帧直接复用。
-      if (!card) {
-        // 卡片骨架只创建一次：标题内左右两个 span 固定保留复用，后续只改文字不重建节点
-        const root = el('div', 'cpu-card');
-        const head = el('div', 'cpu-card-head');
-        const headLeft = el('span', '', `核${slot.cpuId}`);
-        const headRight = el('span', '', '');
-        head.append(headLeft, headRight);
-        const sub = el('div', 'cpu-card-sub');
-        const debt = el('div', 'cpu-debt-text');
-        root.append(head, sub, debt);
-        root.dataset.cpuId = String(slot.cpuId);
-        host.appendChild(root);
-        card = { root, headLeft, headRight, sub, debt };
-        this.cpuCards.set(slot.cpuId, card);
-      }
-      const kse = slot.kseId !== null ? kseMap.get(slot.kseId) : undefined;
-      const idle = !kse || kse.state !== 'RUNNING';
-      // 卡片样式状态只在字符串变化时写入，避免每帧触发无意义的属性突变与样式重算
-      const nextClass = `cpu-card${idle ? ' is-idle' : ''}${kse && kse.kernelDebtTicks > 0 ? ' is-debt' : ''}`;
-      if (card.root.className !== nextClass) card.root.className = nextClass;
-      const nextRightClass = idle ? 'muted' : '';
-      if (card.headRight.className !== nextRightClass) card.headRight.className = nextRightClass;
-      setText(card.headLeft, `核${slot.cpuId}`);
-      setText(card.headRight, idle ? '空闲' : slot.label);
-      setText(card.sub, idle
-        ? '空闲 IDLE'
-        : `PID ${kse.pid} · ${kse.model}${kse.worldDriven ? ' · 世界通道' : ''}`);
-      setText(card.debt, kse && kse.kernelDebtTicks > 0 ? `欠账 ${kse.kernelDebtTicks} tick` : '');
-      // 若节点曾被移除则重新挂回容器。
-      if (!card.root.isConnected) host.appendChild(card.root);
-    }
-    // 清理已不存在核号的旧卡片（例如核数从 8 调小到 2 时移除多余卡片）。
-    for (const [id, card] of this.cpuCards) {
-      if (!activeIds.has(id)) {
-        card.root.remove();
-        this.cpuCards.delete(id);
-      }
-    }
-    // 按核号顺序稳定排列卡片（低频局部移动节点，不销毁 DOM）
-    const ordered = Array.from(this.cpuCards.entries()).sort((a, b) => a[0] - b[0]);
-    let orderChanged = false;
-    ordered.forEach(([, card], idx) => {
-      if (host.children[idx] !== card.root) orderChanged = true;
-    });
-    if (orderChanged) for (const [, card] of ordered) host.appendChild(card.root);
-
-    // 汇总全部存活 KSE 的内核债务 tick，判断是否展示“内核整理中”高亮状态。
-    const m = snap.metrics;
-    const debtSum = snap.kses.reduce((acc, k) => acc + (k.state !== 'TERMINATED' ? k.kernelDebtTicks : 0), 0);
-    const compactActive = tsDiffActive(this.lastFrameTs, this.compactBannerUntilTs) || debtSum > 40 && m.movedSlots > 0;
-    const compactStatus = mustEl('compact-status');
-    compactStatus.dataset.active = compactActive ? 'true' : 'false';
-    setText(compactStatus, compactActive
-      ? `⚙ 内核整理中（内核债务） · 累计整理 CPU 成本 ${m.compactCpuTicksSpent} tick · 搬移 ${m.movedSlots} 槽`
-      : `内核整理累计 CPU 成本 ${m.compactCpuTicksSpent} tick · 累计搬移 ${m.movedSlots} 槽 · 当前在核债务 ${debtSum} tick`);
-  }
-
-  // 更新顶部 5 个核心指标胶囊与“持锁异常退出”告警徽标（仅在大于 0 时显示告警）。
+  // 更新底部 5 个核心指标胶囊与“持锁异常退出”告警徽标（仅在大于 0 时显示告警）。
   private updateMetricsStrip(snap: ReturnType<Kernel['snapshot']>): void {
     const total = snap.memory.zoneIndex.length;
     const free = snap.memory.freePoolFrames;
@@ -1390,8 +1427,8 @@ export class WorkbenchView {
         summary.append(pidText, nameText, stateText, metaText);
         const body = el('div', 'thread-lines');
         details.append(summary, body);
-        // 默认只自动展开前 6 个非内核用户进程，避免首屏过长。
-        const autoOpen = !p.isKernelProcess && index < 6;
+        // 默认只自动展开第 1 个非内核用户进程，保持左侧进程树清爽留白。
+        const autoOpen = !p.isKernelProcess && index < 1;
         details.open = autoOpen;
         // 用户手动展开/折叠时清空签名缓存，下次刷新按需重算内部列表。
         details.addEventListener('toggle', () => {
@@ -1407,14 +1444,18 @@ export class WorkbenchView {
       const ucbs = ucbsByPid.get(p.pid) ?? [];
       const totalItems = kses.length + ucbs.length;
       const showAll = refs.details.dataset.showAll === '1';
-      const showLimit = showAll ? totalItems : Math.min(totalItems, 60);
+      const showLimit = showAll ? totalItems : Math.min(totalItems, 8);
       // 头部签名包含影响摘要显示的字段；摘要每帧低成本更新，内部列表按完整签名按需重绘。
       const head = `${p.pid}|${p.programName}|${p.state}|${p.mutexHeld.size}|${mutexWaitByPid.get(p.pid) ?? 0}|${refs.details.open}|${showLimit}|${totalItems}`;
       setText(refs.pidText, `PID ${p.pid}`);
       setText(refs.nameText, p.programName);
       refs.stateText.className = `state-pill state-${p.state}`;
       setText(refs.stateText, STATE_TEXT[p.state] ?? p.state);
-      setText(refs.metaText, `${ROLE_TEXT[p.role] ?? p.role} · 持锁 ${p.mutexHeld.size} · 锁等待队列 ${mutexWaitByPid.get(p.pid) ?? 0} · 活跃 KSE ${kses.length} / UCB ${ucbs.length}`);
+      const waitCount = mutexWaitByPid.get(p.pid) ?? 0;
+      const metaParts = [`KSE ${kses.length}`, `UCB ${ucbs.length}`];
+      if (p.mutexHeld.size > 0) metaParts.push(`持锁 ${p.mutexHeld.size}`);
+      if (waitCount > 0) metaParts.push(`锁等 ${waitCount}`);
+      setText(refs.metaText, metaParts.join(' · '));
 
       // 折叠状态只更新头部签名即可返回，省去不可见线程行的 DOM 构建。
       if (!refs.details.open) {
@@ -1436,19 +1477,22 @@ export class WorkbenchView {
       refs.lastSig = sig;
 
       const nodes: Node[] = [];
-      // 构造单条 KSE 行：状态圆点、编号、模型徽章、状态胶囊、详情（阻塞原因/世界通道/CPU）与欠账标签。
+      // 构造精简 KSE 行：状态圆点 + 编号 + 模型徽章 + 精简状态/核号（+ 仅非零欠账）。
       const pushKse = (k: (typeof snap.kses)[number]): void => {
         const row = el('div', 'thread-line');
         row.appendChild(el('i', `state-dot dot-${k.state}`));
         row.appendChild(el('span', 'thread-id', `KSE#${k.kseId}`));
         row.appendChild(el('span', `model-badge model-${k.model}`, k.model));
-        const stateLabel = el('span', `state-pill state-${k.state}`, STATE_TEXT[k.state] ?? k.state);
-        row.appendChild(stateLabel);
-        row.appendChild(el('span', 'thread-detail', `${k.state === 'BLOCKED' ? blockReasonText(k.blockReason) : (k.worldDriven ? '世界通道代理' : `cpu=${k.cpuId}`)}`));
+        const stText = k.state === 'BLOCKED'
+          ? `阻塞·${blockReasonText(k.blockReason).split(' ')[0]}`
+          : k.state === 'RUNNING'
+            ? (k.worldDriven ? '运行·世界通道' : `运行 cpu${k.cpuId}`)
+            : (STATE_TEXT[k.state] ?? k.state);
+        row.appendChild(el('span', 'thread-detail', stText));
         if (k.kernelDebtTicks > 0) row.appendChild(el('span', 'thread-debt', `debt ${k.kernelDebtTicks}`));
         nodes.push(row);
       };
-      // 构造单条 UCB/Fiber 行：额外标注绑定宿主 KSE 并判定是否因宿主阻塞而连带挂起。
+      // 构造精简 UCB/Fiber 行：状态圆点 + 编号 + 模型徽章 + 绑定宿主 + 可选阻塞/连带提示。
       const pushUcb = (u: (typeof snap.ucbs)[number]): void => {
         const carrier = snap.kses.find((k) => k.kseId === u.boundKseId);
         // 连带判语：标记位为真，或宿主因某 UCB 进入内核阻塞而该 UCB 自身仍是 READY 且非发起者。
@@ -1457,8 +1501,10 @@ export class WorkbenchView {
         row.appendChild(el('i', `state-dot dot-${u.state}`));
         row.appendChild(el('span', 'thread-id', u.model === 'FIBER' ? `Fiber#${u.utid}` : `UCB#${u.utid}`));
         row.appendChild(el('span', `model-badge model-${u.model}`, u.model));
-        row.appendChild(el('span', `state-pill state-${u.state}`, STATE_TEXT[u.state] ?? u.state));
-        row.appendChild(el('span', 'thread-detail', `→KSE#${u.boundKseId}${u.state === 'BLOCKED' ? ' · ' + blockReasonText(u.blockReason) : ''}`));
+        const stText = u.state === 'BLOCKED'
+          ? `→KSE#${u.boundKseId} · ${blockReasonText(u.blockReason).split(' ')[0]}`
+          : `→KSE#${u.boundKseId} ${STATE_TEXT[u.state] ?? u.state}`;
+        row.appendChild(el('span', 'thread-detail', stText));
         if (cascade) row.appendChild(el('span', 'thread-debt', '连带挂起'));
         nodes.push(row);
       };
@@ -1475,15 +1521,15 @@ export class WorkbenchView {
         pushUcb(u);
         emitted += 1;
       }
-      // 超出当前显示条数时追加“显示全部”按钮；已展开全部且超过 60 条时提供“收起为前 60 条”按钮。
+      // 超出当前显示条数时追加“显示全部”按钮；已展开全部且超过 8 条时提供“收起为前 8 条”按钮。
       if (totalItems > showLimit) {
         const btn = el('button', 'show-all-btn', `显示全部 ${totalItems} 条（当前 ${showLimit}）`);
         btn.type = 'button';
         btn.dataset.pid = String(p.pid);
         btn.dataset.testid = `proc-more-${p.pid}`;
         nodes.push(btn);
-      } else if (showAll && totalItems > 60) {
-        const btn = el('button', 'show-all-btn', '收起为前 60 条');
+      } else if (showAll && totalItems > 8) {
+        const btn = el('button', 'show-all-btn', '收起为前 8 条');
         btn.type = 'button';
         btn.dataset.pid = String(p.pid);
         nodes.push(btn);
@@ -1506,23 +1552,25 @@ export class WorkbenchView {
     }
   }
 
-  // 渲染主观决策旁白流：取最近 30 条日志倒序展示（最新在上），每条显示 tick/PID/reasonCode/目标区与解释。
+  // 渲染精简主观决策旁白流：只保留最近 12 条倒序展示，配合留白卡片避免右侧拥挤。
   private updateDecisionList(snap: ReturnType<Kernel['snapshot']>): void {
     const host = mustEl('decision-list');
-    const rows = snap.decisionLog.slice(-30).reverse();
+    const rows = snap.decisionLog.slice(-12).reverse();
     const frag = document.createDocumentFragment();
     for (const row of rows) {
       const item = el('div', 'decision-item');
       const top = el('div', 'decision-top');
-      top.appendChild(el('span', 'decision-tick', `t=${row.tick}`));
-      top.appendChild(el('span', 'decision-pid', `PID ${row.pid}`));
+      top.appendChild(el('span', 'decision-tick', `t=${row.tick} · PID ${row.pid}`));
       top.appendChild(el('span', `rc-pill rc-${row.reasonCode}`, row.reasonCode));
       top.appendChild(el('span', 'decision-zone', `→ ${row.zoneId}`));
       item.appendChild(top);
-      item.appendChild(el('div', 'decision-text', row.reasonText || row.reasonCode));
+      const summaryText = row.reasonText || row.reasonCode;
+      const desc = el('div', 'decision-text', summaryText);
+      desc.title = summaryText;
+      item.appendChild(desc);
       frag.appendChild(item);
     }
-    // 先按内容签名去重：最近 30 条决策未变化时不重建 DOM，避免列表高频闪烁和滚动跳动
+    // 先按内容签名去重：最近 12 条决策未变化时不重建 DOM，避免列表高频闪烁和滚动跳动
     const sig = rows.length === 0
       ? '__empty__'
       : rows.map((r) => `${r.tick}:${r.pid}:${r.reasonCode}:${r.zoneId}:${r.reasonText}`).join('|');
@@ -1707,9 +1755,4 @@ export class WorkbenchView {
   lastShareSignature(): string {
     return this.lastShareSig;
   }
-}
-
-// 判断时间戳 ts 是否落在 (0, until) 的有效时间窗内，用于整理横幅限时点亮。
-function tsDiffActive(ts: number, until: number): boolean {
-  return ts > 0 && ts < until;
 }
