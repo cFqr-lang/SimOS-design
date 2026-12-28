@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
-import { Kernel } from '../../src/core/kernel';
-import { buildAllocSiteId, type MicroInstr } from '../../src/core/types';
+import { Kernel } from '../../../01_组长_架构与内核/src/core/kernel';
+import { buildAllocSiteId, type MicroInstr } from '../../../01_组长_架构与内核/src/core/types';
 import { loadFunction } from '../../src/world/interpreter';
 
 describe('微指令解释器', () => {
@@ -72,4 +72,4 @@ describe('微指令解释器', () => {
     expect([...exec.siteCallCounts.values()]).toEqual([1]);
     expect(kernel.memory.getMetrics()).toMatchObject({ initialStarveCount: 4, oomRejectCount: 1, oomRejectBig: 1 });
   });
-});
+});

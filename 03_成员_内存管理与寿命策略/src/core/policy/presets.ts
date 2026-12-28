@@ -1,6 +1,6 @@
 /** 策略五开关预设、11 个策略组定义与 K=2/3/5 寿命区数组配置（设计 §4.3、§6.5）。 */
 // 导入开关与区配置类型，以及策略组 ID 与预设结构的内部类型契约。
-import type { PolicySwitches, ZoneConfig } from '../types';
+import type { PolicySwitches, ZoneConfig } from '../../../../01_组长_架构与内核/src/core/types';
 import type { PolicyGroupId, PolicyPreset } from './preset_types';
 
 // 五开关全开基座：消融实验采用“基准方案减一项”的单变量控制思想，统一从全开出发关闭指定一项。
@@ -65,6 +65,36 @@ export const POLICY_PRESETS: Record<PolicyGroupId, PolicyPreset> = {
     switches: switchesOf({}),
     poolMode: 'LIFETIME_ZONES', usesLifetimeZones: true, globalMode: null,
   },
+  C1_NF: {
+    // 经典循环首次适应：与 G1 使用相同的全局池和五个开关，只把“每轮从 0 重新找”
+    // 换成“从上次放置的后一格绕环继续”，用于观察放置游标对碎片与局部性的影响。
+    groupId: 'C1_NF', label: 'Next-Fit 循环首次适应', shortLabel: 'C1 循环首次',
+    switches: switchesOf({
+      enable_behavior_trace: false, enable_online_profile: false,
+      enable_context_cluster: false, enable_compaction: false,
+    }),
+    poolMode: 'GLOBAL', usesLifetimeZones: false, globalMode: 'NF',
+  },
+  C2_WF: {
+    // 经典最坏适应：总是挑剩余空槽最多的兼容页，和 G2 的 Best Fit 形成相反启发式；
+    // 它通常会增加半满页数量，保留其真实缺陷才能作为可信的教材算法对照。
+    groupId: 'C2_WF', label: 'Worst-Fit 最坏适应', shortLabel: 'C2 最坏适应',
+    switches: switchesOf({
+      enable_behavior_trace: false, enable_online_profile: false,
+      enable_context_cluster: false, enable_compaction: false,
+    }),
+    poolMode: 'GLOBAL', usesLifetimeZones: false, globalMode: 'WF',
+  },
+  C3_QF: {
+    // 经典快速适应：按 64B~2048B 精确槽宽维护互不混合的候选桶，申请只查对应桶。
+    // 开关配置与 G1/G2 完全一致，使性能差异只来自“先分桶、后选页”的数据组织方式。
+    groupId: 'C3_QF', label: 'Quick-Fit 快速适应（尺寸桶）', shortLabel: 'C3 快速适应',
+    switches: switchesOf({
+      enable_behavior_trace: false, enable_online_profile: false,
+      enable_context_cluster: false, enable_compaction: false,
+    }),
+    poolMode: 'GLOBAL', usesLifetimeZones: false, globalMode: 'QF',
+  },
   A1_NO_PROFILE: {
     // 消融 A1 仅关在线寿命画像（online_profile=false）：超龄证据与滑窗观测停用，但行为先验仍可用于冷启动试探。
     groupId: 'A1_NO_PROFILE', label: '消融 A1：关闭在线寿命画像', shortLabel: 'A1 无在线画像',
@@ -97,13 +127,15 @@ export const POLICY_PRESETS: Record<PolicyGroupId, PolicyPreset> = {
   },
 };
 
-// 固定 11 组展示与实验遍历顺序：主基线 → G3 → G6 → 主方案 → 先知参考 → 5 个消融组。
+// 固定展示与遍历顺序：论文的原始 11 组顺序与下标完全保留在前，再追加 3 个经典教学对照，
+// 同时桌面下拉会自动接收新增组，无需在界面目录另抄一份策略名单。
 export const POLICY_GROUP_IDS: PolicyGroupId[] = [
   'G1_FF', 'G2_BF', 'G3_FQ', 'G6_SITE_ONLY', 'G4_OURS', 'G5_ORACLE',
   'A1_NO_PROFILE', 'A2_NO_BEHAV', 'A3_NO_ANCHOR', 'A4_NO_CLUSTER', 'A5_NO_COMPACT',
+  'C1_NF', 'C2_WF', 'C3_QF',
 ];
 
-/** 桌面下拉框只展示 10 个非 Oracle 策略组，先知参考只允许无头实验调用。 */
+/** 桌面下拉框展示除 Oracle 外的全部可部署/经典策略组；先知参考只允许无头实验调用。 */
 // 先知参考在交互桌面端不可选：避免学生在手动演示里误把“偷看未来意图的上界参考”当成可部署策略对比；
 // 仅保留在无头批量实验中作理论天花板参考。
 export const UI_POLICY_GROUP_IDS: PolicyGroupId[] = POLICY_GROUP_IDS.filter((id) => id !== 'G5_ORACLE');

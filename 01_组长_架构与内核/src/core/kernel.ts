@@ -13,26 +13,26 @@ import type {
   KernelAllocRequest, KernelOptions, KSE, MemoryDeps, MetricsSnapshot, MicroInstr, MonitorEvent, PCB,
   PendingOp, PolicySwitches, ProcessRole, SyscallInstr, SyscallStepStatus, ThreadModel, UCB, WorkloadKind, ZoneId,
 } from './types';
-import type { ExecutionStep } from '../world/interpreter';
-import { MemoryManager } from './memory';
-import { PolicyEngine, getPolicyPreset } from './policy';
-import { ProcessTable } from './process';
-import { ThreadTable } from './threads';
-import { Scheduler, type SchedulerAlgorithm } from './scheduler';
-import { UltDispatcher } from './ult_dispatch';
-import { SyncIpc } from './sync_ipc';
-import { VirtualDevices } from './devices';
-import { executeInstruction, resumeBlockedCall, buildAllocSiteId, type SyscallContext } from './syscall';
-import { NaturalFreeTable } from './runtime/natural_free';
-import { PendingSpawnQueue } from './runtime/spawn_queue';
-import { WorldBridgeState, type WorldAllocTask } from './runtime/world_bridge';
-import { Interpreter, loadFunction } from '../world/interpreter';
-import { buildScenarioPlan, buildT1Plan } from '../world/scenarios';
-import { getAllTemplates, SITE_S6_BIZ } from '../world/templates';
+import type { ExecutionStep } from '../../../04_成员_设备世界与可视化/src/world/interpreter';
+import { MemoryManager } from '../../../03_成员_内存管理与寿命策略/src/core/memory';
+import { PolicyEngine, getPolicyPreset } from '../../../03_成员_内存管理与寿命策略/src/core/policy';
+import { ProcessTable } from '../../../02_成员_进程线程与调度/src/core/process';
+import { ThreadTable } from '../../../02_成员_进程线程与调度/src/core/threads';
+import { Scheduler, type SchedulerAlgorithm } from '../../../02_成员_进程线程与调度/src/core/scheduler';
+import { UltDispatcher } from '../../../02_成员_进程线程与调度/src/core/ult_dispatch';
+import { SyncIpc } from '../../../02_成员_进程线程与调度/src/core/sync_ipc';
+import { VirtualDevices } from '../../../04_成员_设备世界与可视化/src/core/devices';
+import { executeInstruction, resumeBlockedCall, buildAllocSiteId, type SyscallContext } from '../../../04_成员_设备世界与可视化/src/core/syscall';
+import { NaturalFreeTable } from '../../../04_成员_设备世界与可视化/src/core/runtime/natural_free';
+import { PendingSpawnQueue } from '../../../04_成员_设备世界与可视化/src/core/runtime/spawn_queue';
+import { WorldBridgeState, type WorldAllocTask } from '../../../04_成员_设备世界与可视化/src/core/runtime/world_bridge';
+import { Interpreter, loadFunction } from '../../../04_成员_设备世界与可视化/src/world/interpreter';
+import { buildScenarioPlan, buildT1Plan } from '../../../04_成员_设备世界与可视化/src/world/scenarios';
+import { getAllTemplates, SITE_S6_BIZ } from '../../../04_成员_设备世界与可视化/src/world/templates';
 import type {
   InitialProcessSpec, InitialThreadSpec, PlannedBatch, ScenarioId, ScenarioPlan, SpawnPlanItem,
   WorldChannelSpec,
-} from '../world/scenario_types';
+} from '../../../04_成员_设备世界与可视化/src/world/scenario_types';
 
 export interface KernelInitOptions extends KernelOptions {
   rootSeed?: number;

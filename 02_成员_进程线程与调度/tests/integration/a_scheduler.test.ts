@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { Kernel } from '../../src/core/kernel';
+import { Kernel } from '../../../01_组长_架构与内核/src/core/kernel';
 import { Scheduler } from '../../src/core/scheduler';
 import { SyncIpc } from '../../src/core/sync_ipc';
-import { getWorkloadTemplate } from '../../src/world/templates';
-import type { KSE, MicroInstr, UCB, WorkloadKind } from '../../src/core/types';
+import { getWorkloadTemplate } from '../../../04_成员_设备世界与可视化/src/world/templates';
+import type { KSE, MicroInstr, UCB, WorkloadKind } from '../../../01_组长_架构与内核/src/core/types';
 
 function makeWorkerScript(): MicroInstr[] {
   return [{ op: 'LOOP', times: 4000, body: [{ op: 'TOUCH', varName: 'z' }] }];

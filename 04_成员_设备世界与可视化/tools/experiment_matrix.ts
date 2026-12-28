@@ -6,9 +6,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { METRIC_KEYS, type ExperimentJobInput } from '../src/world/batch_entry';
-import type { ExperimentRow } from '../src/world/batch_types';
-import type { MetricsSnapshot } from '../src/core/types';
+import { METRIC_KEYS, type ExperimentJobInput } from '../../01_组长_架构与内核/src/world/batch_entry';
+import type { ExperimentRow } from '../../01_组长_架构与内核/src/world/batch_types';
+import type { MetricsSnapshot } from '../../01_组长_架构与内核/src/core/types';
 
 // 矩阵配置文件默认路径锚定本模块所在目录（tools/）上级的 experiments/default_matrix.json，与 cwd 无关。
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));

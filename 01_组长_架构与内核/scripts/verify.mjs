@@ -1,7 +1,7 @@
 /**
  * 一键验证门禁（不依赖根 package.json scripts，直接用 node 执行）：
  *   node 01_组长_架构与内核/scripts/verify.mjs
- * 依次执行：① 边界 AST 检查 ② tsc --noEmit ③ vitest run tests ④ vite build。
+ * 依次执行：① 四包边界 AST 检查 ② 跨包全量 tsc --noEmit ③ 四包 vitest run ④ vite build。
  * 所有路径锚定 import.meta.url 与上级 node_modules，失败立即退出非 0。
  */
 import { spawnSync } from 'node:child_process';
@@ -29,10 +29,18 @@ const steps = [
     args: [path.join(nm, 'typescript', 'bin', 'tsc'), '-p', path.join(leaderDir, 'tsconfig.json'), '--noEmit'],
   },
   {
-    // 第 3 步：单次运行（run 非 watch）执行 tests 目录下的 Vitest 单元与集成测试。
-    title: 'Vitest 集成与契约测试（vitest run tests）',
+    // 第 3 步：以仓库根为 Vitest root 一次跑齐 01/02/03/04 四个工作包的全部测试目录。
+    title: 'Vitest 全量测试（01–04 四包 tests）',
     command: process.execPath,
-    args: [path.join(nm, 'vitest', 'vitest.mjs'), 'run', path.join(leaderDir, 'tests')],
+    args: [
+      path.join(nm, 'vitest', 'vitest.mjs'),
+      'run',
+      '--root', repoRoot,
+      path.join(leaderDir, 'tests'),
+      path.join(repoRoot, '02_成员_进程线程与调度', 'tests'),
+      path.join(repoRoot, '03_成员_内存管理与寿命策略', 'tests'),
+      path.join(repoRoot, '04_成员_设备世界与可视化', 'tests'),
+    ],
   },
   {
     // 第 4 步：显式指定 01 目录下的 vite.config.ts 做生产构建，验证打包与前端资源引用无误。

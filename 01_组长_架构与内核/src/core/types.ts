@@ -421,25 +421,25 @@ export type SyscallStepStatus = 'ADVANCE' | 'BLOCKED' | 'RETRY_OOM';
 // BLOCKED：已进入阻塞或 pending 挂起，pc 不推进（唤醒恢复由恢复收尾分支负责推进 resumePc）；
 // RETRY_OOM：MALLOC 底层本次 sysAlloc 失败，解释器按 3.5.3 写 MALLOC_RETRY pendingOp 并调 host.sleep(ctx, 20)。
 
-export interface ExecHost {                        // world/interpreter.ts 唯一依赖宿主接口（A 在 syscall.ts/总装层实现）
+export interface ExecHost {                        // world/interpreter.ts（04）唯一依赖宿主接口（01 kernel.ts 总装层绑定桥闭包，分发到 04 syscall.ts）
   syscall(ctx: ExecContext, call: SyscallInstr): SyscallStepStatus;
-  sleep(ctx: ExecContext, ticks: number): void;    // 用户级 SLEEP：A 侧挂起当前执行实体（写 blockReason='SLEEP'、blockUntilTick=now+ticks；ULT 只挂当前 UCB 不连带宿主；MALLOC 20 tick 重试也走它）
+  sleep(ctx: ExecContext, ticks: number): void;    // 用户级 SLEEP：01 宿主桥调 02 调度/同步逻辑挂起当前执行实体（写 blockReason='SLEEP'、blockUntilTick=now+ticks；ULT 只挂当前 UCB 不连带宿主；MALLOC 20 tick 重试也走它）
   yieldUser(ctx: ExecContext): void;               // 用户态 YIELD：ULT/Fiber 回各自就绪队列、KSE 让出剩余预算，不进内核切换计数
   touch(blockId: number): void;                    // 刷新块 lastTouchTick（0 或不存在句柄幂等 no-op）
-  reportMacroOomReject(sizeBytes: number): void;   // 内部桥接调 memory.recordMacroOomReject(sizeBytes)，解释器绝不直接改 B 指标字段
+  reportMacroOomReject(sizeBytes: number): void;   // 内部桥接调 memory.recordMacroOomReject(sizeBytes)，解释器（04）绝不直接改 03 指标字段
 }
 
 export interface IMemoryManager {
   sysAlloc(req: KernelAllocRequest, opts?: { skipKseDebtCharge?: boolean }): AllocOutcome; // opts.skipKseDebtCharge 仅供世界层 execWorldLogicalAlloc 内部桥传 true，用户 syscall 总线不传
   sysFree(actorPid: number, actorKseId: number, actorUtid: number | null, blockId: number, tick: number): boolean; // 用户态唯一释放入口，固定 reason='SYS_FREE'
-  pinBufferForDma(blockId: number, tick: number): boolean; // A 的 DMA 直写 pin 入口：B 内部校验未释放且 channel==='BUSINESS' 后 dmaPinCount+1（0→1 且 Slab 槽时同步页 pinnedSlotCount+1），返回是否成功
-  completeDmaIo(pinnedBufBlockId: number, pinPfn: number, tick: number): void; // A 在 IRQ1 到期时调用：B 内部防御性解钉、减页 pinnedSlotCount（仅 Slab 且 1→0 跳变），并在 pendingExitReclaim 时执行 completeDeferredReclaim 收尾
+  pinBufferForDma(blockId: number, tick: number): boolean; // 04 DMA 直写 pin 调用入口：03 内部校验未释放且 channel==='BUSINESS' 后 dmaPinCount+1（0→1 且 Slab 槽时同步页 pinnedSlotCount+1），返回是否成功
+  completeDmaIo(pinnedBufBlockId: number, pinPfn: number, tick: number): void; // 04 在 IRQ1 到期时调用：03 内部防御性解钉、减页 pinnedSlotCount（仅 Slab 且 1→0 跳变），并在 pendingExitReclaim 时执行 completeDeferredReclaim 收尾
   releaseNaturalByTimer(blockId: number, expectedOwnerTag: string, tick: number): boolean; // 世界层自然到期内部接口（仅 S4/S6 定时器调）：内部校验 !freed 且 handleHolders.has(expectedOwnerTag)，复用 freeBlockInternal 写 reason='TIMER_FREE'；若持有者不符或 dmaPinCount>0 返回 false 且不改任何状态、不置 pendingExitReclaim、不计 invalidFreeCount
   kernelFreeInternal(blockId: number, tick: number, reason: 'CACHE_LRU' | 'ANCHOR_CLOSE' | 'EXIT_RECLAIM'): boolean; // 内部幂等释放，断言 isKernelOwned 或属于退出清理块
   releaseProcessResources(pid: number, tick: number): number;
-  drainGlobalQueues(tick: number): number; // 测试/收尾清场：释放 B 的 queueBuffers 中全部未消费驻留块并清空 FIFO（同步清 holderBlocks 的 QUEUE: 桶），返回回收块数
-  pushQueue(queueName: string, senderTag: string, blockId: number, tick: number): { ok: boolean; reason?: 'BUSY' | 'INVALID' }; // B 内队列 FIFO 与换标签唯一入口：校验持有者 handleHolders.has(senderTag)、channel==='BUSINESS'、dmaPinCount===0 后 setSoleHolder 到 QUEUE: 标签并经 deps.emitMonitorEvent 发 QUEUE_TRANSFER
-  popQueueForReceiver(queueName: string, receiverTag: string, receiverPid: number, tick: number): { status: 'OK' | 'INCOMPATIBLE' | 'EMPTY'; blockId: number }; // 初始 POP_Q 与恢复收尾统一调用：内部走 popOneForReceiver 并同步 holderBlocks；INCOMPATIBLE 已由 B 移回 FIFO 队尾并计 invalidFreeCount
+  drainGlobalQueues(tick: number): number; // 测试/收尾清场：释放 03 的 queueBuffers 中全部未消费驻留块并清空 FIFO（同步清 holderBlocks 的 QUEUE: 桶），返回回收块数
+  pushQueue(queueName: string, senderTag: string, blockId: number, tick: number): { ok: boolean; reason?: 'BUSY' | 'INVALID' }; // 03 内队列 FIFO 与换标签唯一入口：校验持有者 handleHolders.has(senderTag)、channel==='BUSINESS'、dmaPinCount===0 后 setSoleHolder 到 QUEUE: 标签并经 deps.emitMonitorEvent 发 QUEUE_TRANSFER
+  popQueueForReceiver(queueName: string, receiverTag: string, receiverPid: number, tick: number): { status: 'OK' | 'INCOMPATIBLE' | 'EMPTY'; blockId: number }; // 初始 POP_Q 与恢复收尾统一调用：内部走 popOneForReceiver 并同步 holderBlocks；INCOMPATIBLE 已由 03 移回 FIFO 队尾并计 invalidFreeCount
   compact(targetZone: ZoneId | 'ALL', maxReclaimPages: number, callerKseId: number, isEmergency: boolean): CompactReport;
   getFreePoolFrames(): number;
   getZoneOwnedFrames(): Record<ZoneId, number>;
@@ -454,7 +454,7 @@ export interface IMemoryManager {
   verifyInvariants(mode: 'fast' | 'deep'): string[];
 }
 
-// MemoryManager 构造注入依赖（由 kernel.ts 总装层注入，B 绝不反向 import A/C 内部文件）：
+// MemoryManager 构造注入依赖（由 01 kernel.ts 总装层注入，03 绝不反向 import 01/02/04 内部文件）：
 export interface ProcessPageTableHandle {
   pid: number;                     // 所属进程 PID（IRQ1 延迟收尾按 b.ownerPidForMapping 找回本句柄）
   pageTable: Map<number, PageTableEntry>; // 与 PCB.pageTable 同一 Map 引用
@@ -470,15 +470,15 @@ export interface MemoryDeps {
   poolMode: 'GLOBAL' | 'G3_QUOTA' | 'LIFETIME_ZONES';           // 构造期注入只读配置，与 6.5 配对表一致；切策略重建 MemoryManager 时按新策略重新传入
   fallbackZoneId: ZoneId;                                      // K=2 为 Z_SLOW，K=3/5 为 Z_NORMAL
   getPolicySwitches(): Readonly<PolicySwitches>;                // 强类型开关视图，禁止宽泛 Record<string, boolean>（开关名拼错编译期即报错）
-  emitMonitorEvent(ev: MonitorEvent): void;                     // B 向 Monitor/UI 上报 ALLOC/FREE/QUEUE_TRANSFER 的唯一注入回调；总装层单路绑定，B 不 import C 的 Monitor
+  emitMonitorEvent(ev: MonitorEvent): void;                     // 03 向 Monitor/UI 上报 ALLOC/FREE/QUEUE_TRANSFER 的唯一注入回调；总装层（01）单路绑定，03 不 import policy 内部 Monitor 文件
   getCurrentAllocCallOrdinals: CurrentAllocOrdinalQuery;        // 显式接收 allocSiteId 参数：bridgeCallKey 非 null 返回世界任务三元组；否则读当前脚本 ctx.logicalTaskOrdinal、ctx.siteCallCounts.get(allocSiteId) ?? 0 与 ctx.currentAllocRefTick；普通策略组不读取
   decideAllocation(req: KernelAllocRequest, zones: ZoneSummary[], pressure: GlobalPressureView): AllocDecision;
-  reclaimCleanPageCache(targetFrames: number): number;         // 指向 A 的 devices.ts：A 内按 LRU 选干净未钉住项，先删 pageCache 索引再调 kernelFreeInternal
-  getProcessPageTable(pid: number): ProcessPageTableHandle;   // B 统一维护页表、反查表、VPN 位图和延迟映射计数
+  reclaimCleanPageCache(targetFrames: number): number;         // 指向 04 的 devices.ts：04 内按 LRU 选干净未钉住项，先删 pageCache 索引再调 kernelFreeInternal
+  getProcessPageTable(pid: number): ProcessPageTableHandle;   // 03 统一维护页表、反查表、VPN 位图和延迟映射计数
 }
 
 export interface IPolicyEngine {
-  onKernelEvent(ev: MonitorEvent): void; // C 侧策略/画像唯一事件入口（内部转 LifecycleMonitor/ProfileStore）；总装层禁止再绕过它直调 Monitor 造成双喂
+  onKernelEvent(ev: MonitorEvent): void; // 03 侧策略/画像唯一事件入口（内部转 LifecycleMonitor/ProfileStore）；总装层禁止再绕过它直调 Monitor 造成双喂
   decide(req: KernelAllocRequest, zones: ZoneSummary[], pressure: GlobalPressureView): AllocDecision; // 内部调用唯一权威 selectZone（G3/G4 同函数）
   onTick(tick: number): TickPolicyAdvice;
   getEstimateForPid(pid: number): LifecycleEstimate | null;

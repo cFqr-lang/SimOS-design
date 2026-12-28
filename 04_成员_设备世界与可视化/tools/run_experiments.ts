@@ -10,8 +10,8 @@
  *  - 默认不带 --seeds 时先跑 S1/S2/S5 代表短局校准：折算单局均值 ≤5s 用 30 种子（2310 局），>5s 按 §13.2 降 20 种子（1540 局）。
  *
  * CLI：
- *   npx tsx 01_组长_架构与内核/tools/run_experiments.ts --seeds 3
- *   npx tsx 01_组长_架构与内核/tools/run_experiments.ts --seeds 1 --ticks 20000 --workers 8 --out-dir <dir>
+ *   npx tsx 04_成员_设备世界与可视化/tools/run_experiments.ts --seeds 3
+ *   npx tsx 04_成员_设备世界与可视化/tools/run_experiments.ts --seeds 1 --ticks 20000 --workers 8 --out-dir <dir>
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,8 +21,8 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { performance } from 'node:perf_hooks';
 import { buildSync } from 'esbuild';
-import type { ExperimentRow } from '../src/world/batch_types';
-import { type ExperimentJobInput } from '../src/world/batch_entry';
+import type { ExperimentRow } from '../../01_组长_架构与内核/src/world/batch_types';
+import { type ExperimentJobInput } from '../../01_组长_架构与内核/src/world/batch_entry';
 import type { BatchWorkerMessage } from './batch_worker';
 import {
   buildMatrixJobs,
@@ -50,7 +50,7 @@ export {
   renderLifetimeSvg,
 } from './experiment_matrix';
 
-// 模块自身所在目录与默认输出目录（01 下的 results/），路径锚定 import.meta.url 而不依赖进程 cwd。
+// 模块自身所在目录与默认输出目录（04/tools 上级的 04/results/），路径锚定 import.meta.url 而不依赖进程 cwd。
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_RESULTS_DIR = path.resolve(MODULE_DIR, '../results');
 
@@ -314,13 +314,13 @@ export function parseExperimentCliArgs(argv: readonly string[]): ExperimentCliAr
 }
 
 export const EXPERIMENT_HELP_TEXT = `SimOS 实验跑批器（v2.5.5）
-用法：npx tsx 01_组长_架构与内核/tools/run_experiments.ts [选项]
+用法：npx tsx 04_成员_设备世界与可视化/tools/run_experiments.ts [选项]
   （默认）：先跑 S1/S2/S5 校准折算 20000 tick 单局均值，≤5s 跑 30 种子(2310 局)，>5s 按 §13.2 跑 20 种子(1540 局)
   --seeds N             跑前 N 个正式种子 2026001..2026000+N（如 --seeds 3 为 231 局冒烟，--seeds 1 为 77 局）
   --seeds-list 1,2      显式指定种子数值列表
   --workers W           worker_threads 并发数（默认 min(8, max(1, CPU核数-1))）
   --ticks T             单局 tick 数（默认 20000）
-  --out-dir DIR         输出目录（默认 01_组长_架构与内核/results，自动写 figures/*.svg）
+  --out-dir DIR         输出目录（默认 04_成员_设备世界与可视化/results，自动写 figures/*.svg）
   --scenarios S1,S2     只跑指定 scenarioId 子集（分片调试用）
   --groups G4,G1_FF     只跑指定 groupId（或 __ 前缀基组）子集
   --no-g5               排除 G5_ORACLE 参考组

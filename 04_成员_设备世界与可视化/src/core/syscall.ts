@@ -8,10 +8,10 @@
  */
 import type {
   BlockReason, ExecContext, KSE, PCB, PendingOp, SyscallInstr, SyscallStepStatus, UCB,
-} from './types';
-import type { MemoryManager } from './memory';
+} from '../../../01_组长_架构与内核/src/core/types';
+import type { MemoryManager } from '../../../03_成员_内存管理与寿命策略/src/core/memory';
 import type { VirtualDevices } from './devices';
-import { SyncIpc } from './sync_ipc';
+import { SyncIpc } from '../../../02_成员_进程线程与调度/src/core/sync_ipc';
 
 type SpawnInstr = Extract<SyscallInstr, { op: 'SPAWN_KLT' | 'SPAWN_ULT' | 'SPAWN_FIBER' }>;
 

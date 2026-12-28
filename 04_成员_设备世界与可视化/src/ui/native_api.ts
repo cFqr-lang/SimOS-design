@@ -1,5 +1,5 @@
-import type { Kernel } from '../core/kernel';
-import type { BlockReason, LifeClass, ProcessRole } from '../core/types';
+import type { Kernel } from '../../../01_组长_架构与内核/src/core/kernel';
+import type { BlockReason, LifeClass, ProcessRole } from '../../../01_组长_架构与内核/src/core/types';
 
 // 原生另存为对话框的文件类型过滤器结构，与 Electron 端 dialog 选项对应。
 export interface SaveFileFilter {

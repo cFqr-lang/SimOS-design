@@ -8,7 +8,7 @@ import type {
   KernelAllocRequest, LifeClass, MemoryDeps, MemoryRenderSnapshot, MetricsSnapshot, MonitorEvent,
   PageKind, PageTableEntry, PolicySwitches, ProcessPageTableHandle, SlabPageInfo, ZoneId,
   ZoneSummary, GlobalPressureView,
-} from '../types';
+} from '../../../../01_组长_架构与内核/src/core/types';
 // 两阶段半满页合并腾空算法独立在 defrag.ts，管理器只注入上下文并汇总 CPU 债务。
 import { executeTwoPhaseCompaction } from './defrag';
 // 不变量自检独立成模块，fast/deep 两档分级校验不阻塞日常跑批。
@@ -25,7 +25,8 @@ import { PagePool, type PoolMode } from './pool';
 // Slab 槽位查找与各类选页规则均为纯函数，便于独立单测与复现。
 import {
   filterLifetimeCandidates, findFirstFreeSlot, isPageCompatibleForRequest, pickBestFitPage,
-  pickFirstFitPage, pickG6Page, pickLifetimePage, slotSizeFor, totalSlotsForSlotSize,
+  pickFirstFitPage, pickG6Page, pickLifetimePage, pickNextFitPage, pickQuickFitPage, pickWorstFitPage,
+  slotSizeFor, totalSlotsForSlotSize, type GlobalSlabMode,
 } from './slab';
 // 寿命区容器、下标换算与未满页索引维护函数集中从 zone 模块引入。
 import {
@@ -43,7 +44,7 @@ interface KernelDebtHooks {
 interface SetGroupModeOptions {
   groupId: string;
   poolMode: PoolMode;
-  globalMode?: 'FF' | 'BF' | 'SITE' | null;
+  globalMode?: GlobalSlabMode | null;
   switches?: Partial<PolicySwitches>;
 }
 
@@ -69,7 +70,7 @@ export function isBusinessUserBlock(b: BlockRecord): boolean {
 }
 
 // 按策略组与池模式推导默认五开关，保证未显式注入开关时各对照组也满足预设真值表。
-function presetSwitchesFor(groupId: string, poolMode: PoolMode, globalMode: 'FF' | 'BF' | 'SITE'): PolicySwitches {
+function presetSwitchesFor(groupId: string, poolMode: PoolMode, globalMode: GlobalSlabMode): PolicySwitches {
   if (poolMode === 'GLOBAL') {
     const siteMode = globalMode === 'SITE' || groupId.startsWith('G6');
     if (siteMode) {
@@ -82,7 +83,8 @@ function presetSwitchesFor(groupId: string, poolMode: PoolMode, globalMode: 'FF'
         enable_compaction: true,
       };
     }
-    // G1/G2 传统基线：保留页缓存锚点 LRU 回收（保证缓存救急能力一致），关闭聚簇与合并腾空。
+    // 所有经典放置策略采用同一组开关：只改变选页算法这一自变量，同时保留页缓存
+    // 锚点 LRU 回收（保证缓存救急能力一致），关闭聚簇与合并腾空。
     return {
       enable_behavior_trace: false,
       enable_online_profile: false,
@@ -99,6 +101,35 @@ function presetSwitchesFor(groupId: string, poolMode: PoolMode, globalMode: 'FF'
     enable_context_cluster: true,
     enable_compaction: true,
   };
+}
+
+/**
+ * 从策略组编号解析 GLOBAL 选页算法。
+ *
+ * 预设表是界面展示的权威来源，但 Kernel 为保持公共接口冻结，只向 MemoryManager
+ * 传入 groupId。该映射让 MemoryManager 在缺少显式 globalMode 时也能得到与预设
+ * 完全一致的行为，避免“下拉框写着 Worst Fit，实际仍跑 First Fit”的假策略。
+ */
+function inferGlobalMode(groupId: string, explicit?: GlobalSlabMode | null): GlobalSlabMode {
+  if (explicit) return explicit;
+  if (groupId.startsWith('G6')) return 'SITE';
+  if (groupId.startsWith('G2')) return 'BF';
+  if (groupId.startsWith('C1')) return 'NF';
+  if (groupId.startsWith('C2')) return 'WF';
+  if (groupId.startsWith('C3')) return 'QF';
+  return 'FF';
+}
+
+// 由 GLOBAL 算法反查无 groupId 独立构造时使用的稳定名称；仅用于默认诊断与开关推导。
+function defaultGroupIdForGlobalMode(globalMode: GlobalSlabMode): string {
+  switch (globalMode) {
+    case 'SITE': return 'G6_SITE_ONLY';
+    case 'BF': return 'G2_BF';
+    case 'NF': return 'C1_NF';
+    case 'WF': return 'C2_WF';
+    case 'QF': return 'C3_QF';
+    default: return 'G1_FF';
+  }
 }
 
 export class MemoryManager implements IMemoryManager {
@@ -147,7 +178,15 @@ export class MemoryManager implements IMemoryManager {
   private deps: MemoryDeps;
   private localSwitches: PolicySwitches;
   private groupId: string;
-  private globalMode: 'FF' | 'BF' | 'SITE';
+  private globalMode: GlobalSlabMode;
+  /**
+   * Next Fit 的物理页框环游标，保存“上次分配页的后一格”。
+   *
+   * 其余算法不使用该字段。每次进入 GLOBAL/Next Fit 都从 0 开始，策略切换时复位，
+   * 确保同一实例重放时不受旧策略游标污染。由 free/compact/exit 腾出的 PFN 不特殊
+   * 拨动游标：Next Fit 下轮扫描到它时若兼容自然可以选中，符合该算法的状态定义。
+   */
+  private nextFitCursor = 0;
   // K 寿命区数量配置（2/3/5），构造时锁定并决定 zones 数组结构。
   private readonly kConfig: 2 | 3 | 5;
 
@@ -188,7 +227,7 @@ export class MemoryManager implements IMemoryManager {
   constructor(
     totalFrames = 4096,
     depsOrEmit?: Partial<MemoryDeps> | ((ev: MonitorEvent) => void),
-    options?: { groupId?: string; kConfig?: 2 | 3 | 5; globalMode?: 'FF' | 'BF' | 'SITE' },
+    options?: { groupId?: string; kConfig?: 2 | 3 | 5; globalMode?: GlobalSlabMode },
   ) {
     // 物理片数必须是正整数，否则 owner 定长数组与守恒模型无意义。
     if (!Number.isInteger(totalFrames) || totalFrames <= 0) throw new RangeError('totalFrames 必须为正整数');
@@ -200,17 +239,17 @@ export class MemoryManager implements IMemoryManager {
     const depsObj = typeof depsOrEmit === 'object' && depsOrEmit !== null ? depsOrEmit : undefined;
     const optGroup = options?.groupId ?? '';
     let poolMode: PoolMode = depsObj?.poolMode ?? 'LIFETIME_ZONES';
-    // 未显式传 poolMode 时按策略组前缀推导配对模式：G1/G2/G6 全局混放，G3 固定配额，其余零预留分区。
+    // 未显式传 poolMode 时按策略组前缀推导配对模式：经典放置组均全局混放，G3 固定配额，其余零预留分区。
     if (!depsObj?.poolMode) {
-      if (optGroup.startsWith('G1') || optGroup.startsWith('G2') || optGroup.startsWith('G6')) poolMode = 'GLOBAL';
+      if (optGroup.startsWith('G1') || optGroup.startsWith('G2') || optGroup.startsWith('G6')
+        || optGroup.startsWith('C1') || optGroup.startsWith('C2') || optGroup.startsWith('C3')) poolMode = 'GLOBAL';
       else if (optGroup.startsWith('G3')) poolMode = 'G3_QUOTA';
       else if (options?.globalMode) poolMode = 'GLOBAL';
     }
-    const globalMode: 'FF' | 'BF' | 'SITE' = options?.globalMode
-      ?? (optGroup.startsWith('G6') ? 'SITE' : optGroup.startsWith('G2') ? 'BF' : 'FF');
+    const globalMode = inferGlobalMode(optGroup, options?.globalMode);
     this.globalMode = globalMode;
     this.groupId = options?.groupId
-      ?? (poolMode === 'GLOBAL' ? (globalMode === 'SITE' ? 'G6' : globalMode === 'BF' ? 'G2' : 'G1') : poolMode === 'G3_QUOTA' ? 'G3' : 'G4');
+      ?? (poolMode === 'GLOBAL' ? defaultGroupIdForGlobalMode(globalMode) : poolMode === 'G3_QUOTA' ? 'G3_FQ' : 'G4_OURS');
 
     // 回退区选择：K=2 无普通区故回退到 Z_SLOW，K=3/5 回退到中性普通区 Z_NORMAL；外部传入非法区名时回退默认值。
     const defaultFallback: ZoneId = this.kConfig === 2 ? 'Z_SLOW' : 'Z_NORMAL';
@@ -281,11 +320,10 @@ export class MemoryManager implements IMemoryManager {
 
   setGroupMode(opts: SetGroupModeOptions): void {
     this.groupId = opts.groupId;
-    // 全局选页子模式优先取显式参数；未给时按组名前缀推断 G6=SITE、G2=BF、其余=FF。
-    if (opts.globalMode != null) this.globalMode = opts.globalMode;
-    else if (opts.groupId.startsWith('G6')) this.globalMode = 'SITE';
-    else if (opts.groupId.startsWith('G2')) this.globalMode = 'BF';
-    else this.globalMode = 'FF';
+    // 全局选页子模式优先取显式参数；未给时由同一推断函数处理全部经典/实验组。
+    this.globalMode = inferGlobalMode(opts.groupId, opts.globalMode);
+    // 新策略从环首开始重放；游标属于算法运行状态，不能跨组继承。
+    this.nextFitCursor = 0;
     this.deps.poolMode = opts.poolMode;
     this.deps.fallbackZoneId = this.kConfig === 2 ? 'Z_SLOW' : 'Z_NORMAL';
     this.localSwitches = { ...presetSwitchesFor(this.groupId, opts.poolMode, this.globalMode), ...(opts.switches ?? {}) };
@@ -633,6 +671,32 @@ export class MemoryManager implements IMemoryManager {
           decision.reasonCode = 'RC_LIFE_ZONE_PARTIAL';
           decision.reasonText = 'G2 最佳适应：选剩余空槽最少的兼容未满页';
         }
+      } else if (this.globalMode === 'WF') {
+        // 最坏适应：反过来保留最大剩余空洞，优先选最空的兼容页；高碎片是该算法的
+        // 真实代价，用于和 Best Fit 的“尽量填满一页”形成方向相反的对照。
+        chosenPage = pickWorstFitPage(candidatePages);
+        if (chosenPage) {
+          decision.reasonCode = 'RC_LIFE_ZONE_PARTIAL';
+          decision.reasonText = 'C2 最坏适应：选剩余空槽最多（最空）的兼容未满页';
+        }
+      } else if (this.globalMode === 'NF') {
+        // 循环首次适应必须从这里维护的环形游标继续扫描，不能退化成每轮从 PFN 0 开始的 FF。
+        // 纯函数会从候选集中找游标之后最近的一页，并返回“所选页后一格”供下次使用。
+        const next = pickNextFitPage(candidatePages, this.nextFitCursor, this.totalFrames);
+        chosenPage = next.page;
+        if (chosenPage) {
+          this.nextFitCursor = next.nextCursor;
+          decision.reasonCode = 'RC_LIFE_ZONE_PARTIAL';
+          decision.reasonText = `C1 循环首次适应：绕环命中兼容页，下一轮从游标 ${next.nextCursor} 继续`;
+        }
+      } else if (this.globalMode === 'QF') {
+        // Quick Fit 的精确尺寸桶已由 globalSlabBySlotSize 在构造 candidatePages 前完成；
+        // 这里只沿目标尺寸链取最小 pfn。其命中结果可与 FF 相同，但搜索范围只有目标桶。
+        chosenPage = pickQuickFitPage(candidatePages);
+        if (chosenPage) {
+          decision.reasonCode = 'RC_LIFE_ZONE_PARTIAL';
+          decision.reasonText = `C3 快速适应：在已分好的 ${slotSize}B 精确尺寸链内取最小 pfn`;
+        }
       } else {
         // G1 首次适应：最小 PFN 的兼容未满页。
         chosenPage = pickFirstFitPage(candidatePages);
@@ -679,11 +743,19 @@ export class MemoryManager implements IMemoryManager {
     }
 
     // takeFrameFromPool 原子完成“来源空闲池移除 + owner 改写 + ownedPfns 加入”（GLOBAL 模式标 owner=-2 不入 ownedPfns）。
-    const pfn = this.pool.takeFrameFromPool(zoneIdForBlock);
+    // 仅 GLOBAL/Next Fit 把游标传入池：它从游标处环回领取第一片空框，和半满页搜索保持同一算法语义。
+    const nextFitBeforeTake = this.nextFitCursor;
+    const useNextFitCursor = poolMode === 'GLOBAL' && this.globalMode === 'NF';
+    const pfn = this.pool.takeFrameFromPool(zoneIdForBlock, useNextFitCursor ? nextFitBeforeTake : undefined);
     if (pfn === null) {
       decision.reasonCode = 'RC_STARVE_FAIL';
       decision.reasonText = '领片时来源池耗尽';
       return { ok: false, blockId: -1, zoneId: null, decision };
+    }
+    // Next Fit 新建页也属于一次实际放置，因此游标同样推进到该物理页的后一格；
+    // 若只在复用半满页时推进，长时间新建单槽页会把游标错误地留在旧位置。
+    if (poolMode === 'GLOBAL' && this.globalMode === 'NF') {
+      this.nextFitCursor = (pfn + 1) % this.totalFrames;
     }
 
     // 共享页 ownerPid 固定 -1（不绑定单一进程），私有页绑定本进程 PID 保证整页进程纯度。
@@ -728,6 +800,8 @@ export class MemoryManager implements IMemoryManager {
         this.zones[zIdx]!.ownedPfns.delete(pfn);
       }
       this.pool.returnNonStackFrame(pfn);
+      // 建页事务整体回滚时也回滚 Next Fit 游标，避免失败申请改变后续成功申请的选址。
+      if (useNextFitCursor) this.nextFitCursor = nextFitBeforeTake;
       decision.reasonCode = 'RC_STARVE_FAIL';
       decision.reasonText = '虚拟页号 vpn 号段耗尽';
       return { ok: false, blockId: -1, zoneId: null, decision };
@@ -871,15 +945,20 @@ export class MemoryManager implements IMemoryManager {
       return { ok: false, blockId: -1, zoneId: null, decision };
     }
     // 连续调用 takeFrameFromPool 领离散物理片：物理 PFN 无需连续，后续靠连续虚拟页段映射成连续字节流。
+    const useNextFitCursor = this.pool.poolMode === 'GLOBAL' && this.globalMode === 'NF';
+    const nextFitBeforeTake = this.nextFitCursor;
     const pfns: number[] = [];
     for (let i = 0; i < npages; i += 1) {
-      const pfn = this.pool.takeFrameFromPool(targetZone);
+      const pfn = this.pool.takeFrameFromPool(targetZone, useNextFitCursor ? this.nextFitCursor : undefined);
       if (pfn === null) break;
       pfns.push(pfn);
+      // 多片组逐片沿环前进，等价于连续执行 npages 次 Next Fit 放置。
+      if (useNextFitCursor) this.nextFitCursor = (pfn + 1) % this.totalFrames;
     }
     if (pfns.length < npages) {
       // 领片中途若意外耗尽则把已领到的片全数退回池中，保证分配原子性（要么整组成功要么一片不占）。
       for (const pfn of pfns) this.pool.returnNonStackFrame(pfn);
+      if (useNextFitCursor) this.nextFitCursor = nextFitBeforeTake;
       decision.reasonCode = 'RC_STARVE_FAIL';
       decision.reasonText = '独占组领片过程中片源耗尽';
       return { ok: false, blockId: -1, zoneId: null, decision };
@@ -889,6 +968,7 @@ export class MemoryManager implements IMemoryManager {
     const b = this.buildFrameGroupBlock(req, pfns, mappingScope, zoneIdForBlock, mappingScope === 'KERNEL', false);
     if (!b) {
       // buildFrameGroupBlock 内部在 vpn 段分配失败时已自行归还物理片，这里直接返回失败即可，不可二次归还。
+      if (useNextFitCursor) this.nextFitCursor = nextFitBeforeTake;
       decision.reasonCode = 'RC_STARVE_FAIL';
       decision.reasonText = '虚拟页号连续段不足';
       return { ok: false, blockId: -1, zoneId: null, decision };

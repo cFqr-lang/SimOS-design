@@ -1,11 +1,10 @@
-import { Kernel } from '../core/kernel';
-import type { MetricsSnapshot } from '../core/types';
-import { UI_POLICY_GROUP_IDS, getPolicyPreset } from '../core/policy';
+import { Kernel } from '../../../01_组长_架构与内核/src/core/kernel';
+import type { MetricsSnapshot } from '../../../01_组长_架构与内核/src/core/types';
+import { UI_POLICY_GROUP_IDS, getPolicyPreset } from '../../../03_成员_内存管理与寿命策略/src/core/policy';
 import { SCENARIO_IDS } from '../world/scenario_types';
 import type { ScenarioId } from '../world/scenario_types';
 import { buildScenarioPlan, getScenarioName } from '../world/scenarios';
-import { drawTimeChart } from './charts';
-import type { SeriesSpec } from './charts';
+import * as echarts from 'echarts';
 import { drawMatrix } from './matrixCanvas';
 import {
   buildCsv, el, mustEl, saveTextContent, setText, showGlobalToast,
@@ -38,27 +37,45 @@ interface MetricRowDef {
   formatDiff?: (d: number) => string;
 }
 
-// 左右策略在曲线与图例中的固定配色（左琥珀橙、右天蓝）以及默认时长、采样间隔与最大样本点数常量
-const LEFT_COLOR = '#F59E0B';
-const RIGHT_COLOR = '#38BDF8';
+// 曲线配色板：左基准橙、右基准蓝、辅助序列紫与绿；任意同一张图内各序列颜色严格互不相同
+const CHART_COLORS = {
+  orange: '#F59E0B',
+  blue: '#38BDF8',
+  purple: '#A78BFA',
+  green: '#10B981',
+} as const;
 const DURATION_TICKS = 20000;
 const SAMPLE_STEP = 25;
 const MAX_SAMPLES = 1000;
 
 // 对比表 12 行指标定义：每行声明取值函数、左/右显示格式化函数以及差值（右-左）格式化函数
+// 百分比类千分比字段的差值格式化：+0.00 个百分点（避免与整数差值混淆）
+const permilleDiff = (d: number): string => `${d >= 0 ? '+' : ''}${(d / 10).toFixed(2)} 个百分点`;
+const permilleFmt = (v: number): string => `${(v / 10).toFixed(1)}% (${Math.round(v)}‰)`;
+
+// 实时对比表指标全集（20 项，全部取自 MetricsSnapshot 真实字段；行 ID v3-row-<key> 与导出 CSV 同步生成）
+// 标签后缀标明方向：↑ 越高越好、↓ 越低越好；切换对照组时按左/右所属指标理解，不单凭方向判定优劣。
 const METRIC_ROWS: readonly MetricRowDef[] = [
-  { key: 'freePoolFrames', label: 'FreePool 剩余片', value: (m, free) => free || m.freePoolFrames, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'admissionRatePermille', label: '准入率（admissionRatePermille）', value: (m) => m.admissionRatePermille, format: (v) => `${(v / 10).toFixed(1)}% (${Math.round(v)}‰)`, formatDiff: (d) => `${d >= 0 ? '+' : ''}${(d / 10).toFixed(2)} 个百分点` },
-  { key: 'blocksFreedCount', label: '正常释放块数（blocksFreedCount）', value: (m) => m.blocksFreedCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'completedTaskCount', label: '完成任务数 / 完成批次', value: (m) => m.completedTaskCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'retainedPagePermille', label: '半满滞留页比例（retainedPagePermille）', value: (m) => m.retainedPagePermille, format: (v) => `${(v / 10).toFixed(1)}% (${Math.round(v)}‰)`, formatDiff: (d) => `${d >= 0 ? '+' : ''}${(d / 10).toFixed(2)} 个百分点` },
-  { key: 'meanStrandedBytes', label: '平均滞留字节（meanStrandedBytes）', value: (m) => m.meanStrandedBytes, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(Math.round(d)) },
-  { key: 'oomRejectCount', label: '累计 OOM 拒绝（oomRejectCount）', value: (m) => m.oomRejectCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'slabPagesRecycled', label: 'Slab 整片归还次数（slabPagesRecycled）', value: (m) => m.slabPagesRecycled, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'contextSwitchCount', label: '内核切换次数（contextSwitchCount）', value: (m) => m.contextSwitchCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'ultSwitchCount', label: '用户态切换次数（ultSwitchCount）', value: (m) => m.ultSwitchCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'compactCpuTicksSpent', label: '整理 CPU 成本（compactCpuTicksSpent）', value: (m) => m.compactCpuTicksSpent, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'initialStarveCount', label: '初始饥饿次数（initialStarveCount）', value: (m) => m.initialStarveCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'freePoolFrames', label: 'FreePool 剩余片（瞬时）', value: (m, free) => free || m.freePoolFrames, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'avgFreePoolPermille', label: '时间平均 FreePool 水位（越高空闲余量越足 ↑）', value: (m) => m.avgFreePoolPermille, format: permilleFmt, formatDiff: permilleDiff },
+  { key: 'poolEmptyTimePermille', label: '公共池耗尽时间占比（越低越不缺片 ↓）', value: (m) => m.poolEmptyTimePermille, format: permilleFmt, formatDiff: permilleDiff },
+  { key: 'admissionRatePermille', label: '准入率 admissionRatePermille（越高越好 ↑）', value: (m) => m.admissionRatePermille, format: permilleFmt, formatDiff: permilleDiff },
+  { key: 'initialStarveCount', label: '初始饥饿次数 initialStarveCount（越低越好 ↓）', value: (m) => m.initialStarveCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'oomRejectCount', label: '累计 OOM 拒绝 oomRejectCount（越低越好 ↓）', value: (m) => m.oomRejectCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'blocksFreedCount', label: '正常释放块数 blocksFreedCount（配对吞吐基准）', value: (m) => m.blocksFreedCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'completedTaskCount', label: '完成任务数 / 完成批次（配对吞吐基准）', value: (m) => m.completedTaskCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'retainedPagePermille', label: '半满滞留页比例 retainedPagePermille（越低越好 ↓）', value: (m) => m.retainedPagePermille, format: permilleFmt, formatDiff: permilleDiff },
+  { key: 'meanStrandedBytes', label: '时间平均滞留字节 meanStrandedBytes（越低越好 ↓）', value: (m) => m.meanStrandedBytes, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(Math.round(d)) },
+  { key: 'strandedWastePermille', label: '时间平均滞留浪费占比 strandedWastePermille（↓）', value: (m) => m.strandedWastePermille, format: permilleFmt, formatDiff: permilleDiff },
+  { key: 'sizeRoundingWasteBytes', label: '期末尺寸档取整浪费字节（越低越好 ↓）', value: (m) => m.sizeRoundingWasteBytes, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(Math.round(d)) },
+  { key: 'strandedByteTicksPerFreedBlock', label: '单位释放块滞留代价（字节·tick，越低越好 ↓）', value: (m) => m.strandedByteTicksPerFreedBlock, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(Math.round(d)) },
+  { key: 'slabPagesRecycled', label: 'Slab 整片归还次数 slabPagesRecycled（周转，越高越好 ↑）', value: (m) => m.slabPagesRecycled, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'pageRecycleCount', label: '物理片归还公共池次数 pageRecycleCount', value: (m) => m.pageRecycleCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'movedSlots', label: '合并腾空搬移槽数 movedSlots（搬移越少越省 ↓）', value: (m) => m.movedSlots, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'compactCpuTicksSpent', label: '整理 CPU 成本 compactCpuTicksSpent（↓）', value: (m) => m.compactCpuTicksSpent, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'contextSwitchCount', label: '内核切换次数 contextSwitchCount', value: (m) => m.contextSwitchCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'ultSwitchCount', label: '用户态切换次数 ultSwitchCount', value: (m) => m.ultSwitchCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'spawnPendingAtEnd', label: '期末未派生完成请求数 spawnPendingAtEnd（↓）', value: (m) => m.spawnPendingAtEnd, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
 ];
 
 // 带符号整数格式化：先四舍五入消除浮点尾差，正数补 + 号，负数与 0 直接转字符串
@@ -132,26 +149,27 @@ export const VIEW3_HTML = `
       </section>
     </div>
 
+    <div class="v3-charts-hint muted">ECharts 交互提示：点击每张图顶部的图例即可显示 / 隐藏对应曲线（隐藏的图例会变灰）；鼠标悬停曲线查看各时刻精确数值；下方小字圆点仅为实时数值读数。同一张图内各曲线颜色严格互不重复。</div>
     <div class="v3-charts-grid">
       <section class="panel chart-card">
         <div class="panel-header compact"><h2>① 公共空闲片池剩余片数曲线（FreePool 水位）</h2><span class="muted" style="font-size:11px">单位：片（0~4096）</span></div>
+        <div class="chart-canvas-wrap"><div id="v3-chart-1" data-testid="v3-chart-1" class="echarts-host"></div></div>
         <div id="v3-legend-1" class="chart-legend"></div>
-        <div class="chart-canvas-wrap"><canvas id="v3-chart-1" data-testid="v3-chart-1"></canvas></div>
       </section>
       <section class="panel chart-card">
-        <div class="panel-header compact"><h2>② 半满滞留页比例 与 累计准入成功率</h2><span class="muted" style="font-size:11px">实线=准入率 · 虚线=半满率（配对防“少干活显得干净”）</span></div>
+        <div class="panel-header compact"><h2>② 半满滞留页比例 与 累计准入成功率</h2><span class="muted" style="font-size:11px">实线=准入率 · 虚线=半满率（四色严格不同）</span></div>
+        <div class="chart-canvas-wrap"><div id="v3-chart-2" data-testid="v3-chart-2" class="echarts-host"></div></div>
         <div id="v3-legend-2" class="chart-legend"></div>
-        <div class="chart-canvas-wrap"><canvas id="v3-chart-2" data-testid="v3-chart-2"></canvas></div>
       </section>
       <section class="panel chart-card">
-        <div class="panel-header compact"><h2>③ 累计 OOM 拒绝次数 与 完成任务批次完成数</h2><span class="muted" style="font-size:11px">双纵轴：左 OOM 次数 / 右完成数</span></div>
+        <div class="panel-header compact"><h2>③ 累计 OOM 拒绝次数 与 完成任务批次完成数</h2><span class="muted" style="font-size:11px">双纵轴：左 OOM 次数 / 右完成数（四色严格不同）</span></div>
+        <div class="chart-canvas-wrap"><div id="v3-chart-3" data-testid="v3-chart-3" class="echarts-host"></div></div>
         <div id="v3-legend-3" class="chart-legend"></div>
-        <div class="chart-canvas-wrap"><canvas id="v3-chart-3" data-testid="v3-chart-3"></canvas></div>
       </section>
       <section class="panel chart-card">
         <div class="panel-header compact"><h2>④ 累计 Slab 整片归还次数（周转率）</h2><span class="muted" style="font-size:11px">slabPagesRecycled · 单位：次</span></div>
+        <div class="chart-canvas-wrap"><div id="v3-chart-4" data-testid="v3-chart-4" class="echarts-host"></div></div>
         <div id="v3-legend-4" class="chart-legend"></div>
-        <div class="chart-canvas-wrap"><canvas id="v3-chart-4" data-testid="v3-chart-4"></canvas></div>
       </section>
     </div>
 
@@ -201,6 +219,10 @@ export class CompareView {
   // 缓存对比表每行的四个数据单元格引用与图例数值文本节点引用，避免每次刷新重复查询 DOM
   private tableRowNodes = new Map<string, { left: HTMLElement; right: HTMLElement; diff: HTMLElement; rel: HTMLElement }>();
   private legendNodes = new Map<string, { value: HTMLElement; base: string }>();
+  // ECharts 实例缓存（四张图各一个）与下次绘制是否强制全量重置标志（全量重置才清空图例显隐状态）
+  private charts: echarts.ECharts[] = [];
+  private chartsResizeObserver: ResizeObserver | null = null;
+  private chartsNeedFullReset = true;
 
   constructor(readonly root: HTMLElement) {
     // 注入模板并设定默认对比组合：左 G1_FF（首次适应全局混放）对右 G4_OURS（寿命感知），场景 S2
@@ -214,7 +236,7 @@ export class CompareView {
     this.reloadCompare(true);
   }
 
-  // 按 METRIC_ROWS 一次性创建对比表的 12 行骨架，缓存四个数据单元格节点以便后续只改文本不重排 DOM
+  // 按 METRIC_ROWS 一次性创建对比表全部指标行骨架，缓存四个数据单元格节点以便后续只改文本不重排 DOM
   private buildTableSkeleton(): void {
     const tbody = mustEl('v3-table-body');
     for (const def of METRIC_ROWS) {
@@ -343,6 +365,7 @@ export class CompareView {
     this.samples = [];
     this.lastSampleTick = 0;
     this.recordSample(true);
+    this.chartsNeedFullReset = true; // 换场景/换策略复位时恢复全部曲线默认显示
     this.updateRunButton();
     this.buildChartLegends();
     this.refreshAllPanels(true);
@@ -395,7 +418,7 @@ export class CompareView {
     }
   }
 
-  // 重建四张图的图例项与对比表左右表头：清空旧图例节点，按当前左右策略名生成带色线的图例小项
+  // 重建图表下方的“实时数值读数条”（纯文字读数，不做成线条图例以免与 ECharts 可点击图例混淆）与对比表左右表头
   private buildChartLegends(): void {
     this.legendNodes.clear();
     const lp = getPolicyPreset(this.leftKernel.getConfig().policyGroup);
@@ -403,38 +426,39 @@ export class CompareView {
     const leftName = `左 ${lp.groupId}`;
     const rightName = `右 ${rp.groupId}`;
 
-    // 内部辅助函数：在指定图例容器中追加“色线示例（实线或虚线）+ 数值文本”结构并缓存数值节点
-    const addItem = (hostId: string, key: string, color: string, dashed: boolean, base: string): void => {
+    // 在指定读数容器追加一个“同色小圆点 + 数值文本”结构并缓存数值节点，颜色与 ECharts 曲线一一对应
+    const addItem = (hostId: string, key: string, color: string, base: string): void => {
       const host = mustEl(hostId);
       const chip = el('span', 'legend-chip');
-      const line = el('span', `legend-line${dashed ? ' dashed' : ''}`);
-      line.style.color = color;
+      const dot = el('span', '', '● ');
+      dot.style.color = color;
       const value = el('span', '', base);
-      chip.append(line, value);
+      chip.append(dot, value);
       host.appendChild(chip);
       this.legendNodes.set(key, { value, base });
     };
 
     for (const id of ['v3-legend-1', 'v3-legend-2', 'v3-legend-3', 'v3-legend-4']) {
-      mustEl(id).replaceChildren();
+      const host = mustEl(id);
+      host.replaceChildren();
+      host.appendChild(el('span', 'muted', '当前值读数：'));
     }
-    // 图 1 图例（左右 FreePool 实线）与图 2 图例（左右准入实线 + 左右半满虚线）
-    addItem('v3-legend-1', 'c1-l', LEFT_COLOR, false, `${leftName} FreePool`);
-    addItem('v3-legend-1', 'c1-r', RIGHT_COLOR, false, `${rightName} FreePool`);
+    // 各图读数颜色与对应 ECharts 序列颜色严格一致（同图内各不相同）
+    addItem('v3-legend-1', 'c1-l', CHART_COLORS.orange, `${leftName} FreePool`);
+    addItem('v3-legend-1', 'c1-r', CHART_COLORS.blue, `${rightName} FreePool`);
 
-    addItem('v3-legend-2', 'c2-la', LEFT_COLOR, false, `${leftName} 准入`);
-    addItem('v3-legend-2', 'c2-ra', RIGHT_COLOR, false, `${rightName} 准入`);
-    addItem('v3-legend-2', 'c2-lr', LEFT_COLOR, true, '左半满(虚线)');
-    addItem('v3-legend-2', 'c2-rr', RIGHT_COLOR, true, '右半满(虚线)');
+    addItem('v3-legend-2', 'c2-la', CHART_COLORS.orange, `${leftName} 准入`);
+    addItem('v3-legend-2', 'c2-ra', CHART_COLORS.blue, `${rightName} 准入`);
+    addItem('v3-legend-2', 'c2-lr', CHART_COLORS.purple, '左半满');
+    addItem('v3-legend-2', 'c2-rr', CHART_COLORS.green, '右半满');
 
-    // 图 3 图例（OOM 用左右策略色，完成批次用紫/绿区分右轴序列）与图 4 图例（左右 Slab 归还）
-    addItem('v3-legend-3', 'c3-lo', LEFT_COLOR, false, `${leftName} OOM`);
-    addItem('v3-legend-3', 'c3-ro', RIGHT_COLOR, false, `${rightName} OOM`);
-    addItem('v3-legend-3', 'c3-lc', '#C084FC', false, '左完成批次');
-    addItem('v3-legend-3', 'c3-rc', '#34D399', false, '右完成批次');
+    addItem('v3-legend-3', 'c3-lo', CHART_COLORS.orange, `${leftName} OOM`);
+    addItem('v3-legend-3', 'c3-ro', CHART_COLORS.blue, `${rightName} OOM`);
+    addItem('v3-legend-3', 'c3-lc', CHART_COLORS.purple, '左完成批次');
+    addItem('v3-legend-3', 'c3-rc', CHART_COLORS.green, '右完成批次');
 
-    addItem('v3-legend-4', 'c4-l', LEFT_COLOR, false, `${leftName} Slab 归还`);
-    addItem('v3-legend-4', 'c4-r', RIGHT_COLOR, false, `${rightName} Slab 归还`);
+    addItem('v3-legend-4', 'c4-l', CHART_COLORS.orange, `${leftName} Slab 归还`);
+    addItem('v3-legend-4', 'c4-r', CHART_COLORS.blue, `${rightName} Slab 归还`);
 
     // 同步刷新对比表表头文本为“左侧/右侧 + 策略短标签 + 策略组编号”
     const leftPreset = getPolicyPreset(this.leftKernel.getConfig().policyGroup);
@@ -554,66 +578,175 @@ export class CompareView {
     }
   }
 
-  // 绘制四张时间序列曲线图：横轴上限取计划时长、当前 tick 与最新样本 tick 的最大值，避免单步超计划后截断
+  // 惰性初始化四个 ECharts 实例并监听容器尺寸变化（隐藏 Tab 再切回时容器从 0 变回全宽会自动 resize）
+  private ensureECharts(): void {
+    if (this.charts.length === 4) return;
+    for (let i = 1; i <= 4; i += 1) {
+      this.charts.push(echarts.init(mustEl(`v3-chart-${i}`), undefined, { renderer: 'canvas' }));
+    }
+    if (typeof ResizeObserver !== 'undefined' && !this.chartsResizeObserver) {
+      this.chartsResizeObserver = new ResizeObserver(() => {
+        for (const inst of this.charts) {
+          const dom = inst.getDom();
+          if (dom.clientWidth > 0 && dom.clientHeight > 0) inst.resize();
+        }
+      });
+      for (const inst of this.charts) this.chartsResizeObserver.observe(inst.getDom());
+    }
+  }
+
+  // 构建单张 ECharts 折线图配置：原生 legend 支持点击显隐线条，动画关闭保证实时刷新平稳，序列颜色严格唯一
+  private buildEChartOption(
+    s: readonly CompareSample[],
+    xMax: number,
+    specs: ReadonlyArray<{ name: string; color: string; rightAxis?: boolean; dashed?: boolean; pick: (p: CompareSample) => number }>,
+    opt: { leftMin?: number; leftMax?: number; rightMin?: number; rightMax?: number; fmt: (v: number) => string },
+  ): echarts.EChartsOption {
+    const colors = specs.map((sp) => sp.color);
+    // 硬校验：同一图内不得出现两个相同颜色的序列（小写归一后比较十六进制色值）
+    if (new Set(colors.map((c) => c.toLowerCase())).size !== colors.length) {
+      throw new Error(`同一图表内曲线颜色重复：${colors.join(',')}`);
+    }
+    const hasRight = specs.some((sp) => sp.rightAxis);
+
+    const leftAxis: Record<string, unknown> = {
+      type: 'value',
+      min: opt.leftMin ?? 0,
+      axisLabel: { color: '#94A3B8', fontSize: 10 },
+      axisLine: { show: true, lineStyle: { color: '#475569' } },
+      splitLine: { lineStyle: { color: '#1E293B' } },
+    };
+    if (opt.leftMax !== undefined) leftAxis.max = opt.leftMax;
+    const yAxis: Array<Record<string, unknown>> = [leftAxis];
+    if (hasRight) {
+      const rightAxis: Record<string, unknown> = {
+        type: 'value',
+        position: 'right',
+        min: opt.rightMin ?? 0,
+        axisLabel: { color: '#94A3B8', fontSize: 10 },
+        axisLine: { show: true, lineStyle: { color: '#475569' } },
+        splitLine: { show: false },
+      };
+      if (opt.rightMax !== undefined) rightAxis.max = opt.rightMax;
+      yAxis.push(rightAxis);
+    }
+
+    return {
+      backgroundColor: '#0B1020',
+      animation: false,
+      color: colors,
+      legend: {
+        type: 'scroll',
+        selectedMode: true, // 开启点击图例切换显示/隐藏对应曲线
+        top: 2,
+        left: 10,
+        right: 10,
+        itemWidth: 20,
+        itemHeight: 10,
+        itemGap: 14,
+        inactiveColor: '#64748B',
+        textStyle: { color: '#E2E8F0', fontSize: 11 },
+        pageIconColor: CHART_COLORS.blue,
+        pageIconInactiveColor: '#475569',
+        pageTextStyle: { color: '#94A3B8' },
+      },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: 'rgba(11,16,32,0.95)',
+        borderColor: '#334155',
+        textStyle: { color: '#E2E8F0', fontSize: 11 },
+        axisPointer: { type: 'line', lineStyle: { color: '#64748B' } },
+        valueFormatter: (v) => opt.fmt(Number(v)),
+      },
+      grid: { left: 52, right: hasRight ? 58 : 22, top: 38, bottom: 26 },
+      xAxis: {
+        type: 'value',
+        min: 0,
+        max: xMax,
+        axisLabel: { color: '#64748B', fontSize: 10 },
+        axisLine: { lineStyle: { color: '#334155' } },
+        splitLine: { show: false },
+      },
+      yAxis: yAxis as echarts.EChartsOption['yAxis'],
+      series: specs.map((sp) => ({
+        name: sp.name,
+        type: 'line' as const,
+        yAxisIndex: sp.rightAxis ? 1 : 0,
+        showSymbol: false,
+        symbolSize: 4,
+        smooth: false,
+        lineStyle: { width: 2, color: sp.color, type: sp.dashed ? ('dashed' as const) : ('solid' as const) },
+        itemStyle: { color: sp.color },
+        emphasis: { focus: 'none' as const, lineStyle: { width: 3 } },
+        data: s.map((p) => [p.tick, sp.pick(p)]),
+      })),
+    };
+  }
+
+  // 用 ECharts 绘制四张时间序列曲线图；平时 merge 更新以保留用户点击图例设置的显隐状态，reload 时 notMerge 全量重置
   private drawCharts(): void {
+    this.ensureECharts();
     const s = this.samples;
     const tick = this.leftKernel.tick;
     const xMax = Math.max(this.durationTicks, tick, s.at(-1)?.tick ?? 0);
     const totalFrames = this.leftKernel.getConfig().totalFrames;
-    // 横坐标取值函数统一返回采样点所在的整数 tick
-    const xOf = (item: CompareSample): number => item.tick;
+    const intFmt = (v: number): string => String(Math.round(v));
 
-    // 图 1：FreePool 水位曲线，纵轴固定 0~物理总片数 totalFrames，直观对比公共空闲池消耗速度
-    drawTimeChart<CompareSample>(
-      mustEl<HTMLCanvasElement>('v3-chart-1'),
+    // 图 1：左橙右蓝两种颜色（FreePool 水位）
+    const opt1 = this.buildEChartOption(
       s,
-      xOf,
+      xMax,
       [
-        { label: '左 FreePool', color: LEFT_COLOR, axis: 'left', value: (p) => p.leftFree },
-        { label: '右 FreePool', color: RIGHT_COLOR, axis: 'left', value: (p) => p.rightFree },
+        { name: '左 FreePool', color: CHART_COLORS.orange, pick: (p) => p.leftFree },
+        { name: '右 FreePool', color: CHART_COLORS.blue, pick: (p) => p.rightFree },
       ],
-      { xMax, leftUnit: 'FreePool 片数', leftMin: 0, leftMax: totalFrames },
+      { leftMin: 0, leftMax: totalFrames, fmt: intFmt },
     );
 
-    // 图 2：准入率画实线、半满滞留率画虚线（左右虚线间隔图案不同便于区分），统一使用 0~100% 纵轴
-    drawTimeChart<CompareSample>(
-      mustEl<HTMLCanvasElement>('v3-chart-2'),
+    // 图 2：准入与半满共 4 条线，颜色依次橙、蓝、紫、绿，同图严格四色互不相同（实线准入 / 虚线半满）
+    const opt2 = this.buildEChartOption(
       s,
-      xOf,
+      xMax,
       [
-        { label: '左准入率', color: LEFT_COLOR, axis: 'left', value: (p) => p.leftAdmission / 10 },
-        { label: '右准入率', color: RIGHT_COLOR, axis: 'left', value: (p) => p.rightAdmission / 10 },
-        { label: '左半满率', color: LEFT_COLOR, axis: 'left', dashed: true, dashPattern: [7, 4], value: (p) => p.leftRetained / 10 },
-        { label: '右半满率', color: RIGHT_COLOR, axis: 'left', dashed: true, dashPattern: [2, 3], value: (p) => p.rightRetained / 10 },
+        { name: '左准入率', color: CHART_COLORS.orange, pick: (p) => p.leftAdmission / 10 },
+        { name: '右准入率', color: CHART_COLORS.blue, pick: (p) => p.rightAdmission / 10 },
+        { name: '左半满率', color: CHART_COLORS.purple, dashed: true, pick: (p) => p.leftRetained / 10 },
+        { name: '右半满率', color: CHART_COLORS.green, dashed: true, pick: (p) => p.rightRetained / 10 },
       ],
-      { xMax, leftUnit: '百分比 %（实线准入 / 虚线半满）', leftMin: 0, leftMax: 100 },
+      { leftMin: 0, leftMax: 100, fmt: (v) => `${v.toFixed(1)}%` },
     );
 
-    // 图 3：双纵轴对比——左轴累计 OOM 拒绝次数（左右策略色），右轴完成任务批次完成数（紫/绿两色）
-    drawTimeChart<CompareSample>(
-      mustEl<HTMLCanvasElement>('v3-chart-3'),
+    // 图 3：双纵轴共 4 条线，颜色依次橙、蓝、紫、绿，同图严格四色互不相同（左轴 OOM / 右轴完成批次）
+    const opt3 = this.buildEChartOption(
       s,
-      xOf,
+      xMax,
       [
-        { label: '左 OOM', color: LEFT_COLOR, axis: 'left', value: (p) => p.leftOom },
-        { label: '右 OOM', color: RIGHT_COLOR, axis: 'left', value: (p) => p.rightOom },
-        { label: '左完成批次', color: '#C084FC', axis: 'right', value: (p) => p.leftCompleted },
-        { label: '右完成批次', color: '#34D399', axis: 'right', value: (p) => p.rightCompleted },
+        { name: '左 OOM', color: CHART_COLORS.orange, pick: (p) => p.leftOom },
+        { name: '右 OOM', color: CHART_COLORS.blue, pick: (p) => p.rightOom },
+        { name: '左完成批次', color: CHART_COLORS.purple, rightAxis: true, pick: (p) => p.leftCompleted },
+        { name: '右完成批次', color: CHART_COLORS.green, rightAxis: true, pick: (p) => p.rightCompleted },
       ],
-      { xMax, leftUnit: '累计 OOM 次数', rightUnit: '完成任务/批次', leftMin: 0, rightMin: 0 },
+      { leftMin: 0, rightMin: 0, fmt: intFmt },
     );
 
-    // 图 4：累计 Slab 整片归还次数曲线，衡量 Slab 页片周转回收活跃度，纵轴下限固定为 0
-    drawTimeChart<CompareSample>(
-      mustEl<HTMLCanvasElement>('v3-chart-4'),
+    // 图 4：左橙右蓝两种颜色（Slab 整片归还次数）
+    const opt4 = this.buildEChartOption(
       s,
-      xOf,
+      xMax,
       [
-        { label: '左 Slab 归还', color: LEFT_COLOR, axis: 'left', value: (p) => p.leftSlab },
-        { label: '右 Slab 归还', color: RIGHT_COLOR, axis: 'left', value: (p) => p.rightSlab },
+        { name: '左 Slab 归还', color: CHART_COLORS.orange, pick: (p) => p.leftSlab },
+        { name: '右 Slab 归还', color: CHART_COLORS.blue, pick: (p) => p.rightSlab },
       ],
-      { xMax, leftUnit: 'slabPagesRecycled 次', leftMin: 0 },
+      { leftMin: 0, fmt: intFmt },
     );
+
+    const options = [opt1, opt2, opt3, opt4];
+    for (let i = 0; i < this.charts.length; i += 1) {
+      const inst = this.charts[i]!;
+      if (this.chartsNeedFullReset) inst.setOption(options[i]!, true);
+      else inst.setOption(options[i]!, { lazyUpdate: true });
+    }
+    this.chartsNeedFullReset = false;
   }
 
   // 构建导出 CSV 的客观指标摘要数据行：使用未格式化的原始数值，附带差值与保留两位小数的相对变化百分比
@@ -633,7 +766,7 @@ export class CompareView {
     return rows;
   }
 
-  // 导出实验 CSV：包含配置摘要区、12 项指标当前汇总表与全部历史时间序列，开头加 UTF-8 BOM 防止表格软件乱码
+  // 导出实验 CSV：包含配置摘要区、全部指标当前汇总表与全部历史时间序列，开头加 UTF-8 BOM 防止表格软件乱码
   async exportCompareCsv(): Promise<SaveOutcome> {
     const lc = this.leftKernel.getConfig();
     const rc = this.rightKernel.getConfig();

@@ -9,10 +9,10 @@
  */
 import { Kernel } from '../core/kernel';
 import type { KernelOptions, MetricsSnapshot, PolicySwitches } from '../core/types';
-import { SCENARIO_IDS, type ScenarioId } from './scenario_types';
-import { buildScenarioPlan } from './scenarios';
+import { SCENARIO_IDS, type ScenarioId } from '../../../04_成员_设备世界与可视化/src/world/scenario_types';
+import { buildScenarioPlan } from '../../../04_成员_设备世界与可视化/src/world/scenarios';
 import { computeRunFingerprint } from './fingerprint';
-import { SITE_S6_BIZ } from './templates';
+import { SITE_S6_BIZ } from '../../../04_成员_设备世界与可视化/src/world/templates';
 import type {
   BatchResult, ExperimentJob, ExperimentRow, RunBatchOptions,
 } from './batch_types';

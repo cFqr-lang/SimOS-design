@@ -4,7 +4,7 @@
  * Canvas 和 DOM 不应直接持有 Kernel 内部对象。此函数将快照转换为
  * 页面可以安全消费的普通数据，并复制 TypedArray，防止渲染层误改内核状态。
  */
-import type { Kernel } from '../core/kernel';
+import type { Kernel } from '../../../01_组长_架构与内核/src/core/kernel';
 
 // 工作台快照直接跟随演示总装的返回类型，公共实验快照由 types.ts 定义。
 type KernelSnapshot = ReturnType<Kernel['snapshot']>;

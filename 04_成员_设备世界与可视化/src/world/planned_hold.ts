@@ -1,5 +1,5 @@
 /** 计划持有期纯函数：无状态、不消耗共享随机游标、跨所有策略组严格一致（设计 §6.5、§7.4.1）。 */
-import { hashText, mulberry32 } from '../core/prng';
+import { hashText, mulberry32 } from '../../../01_组长_架构与内核/src/core/prng';
 import {
   SITE_S2_FAST, SITE_S2_SLOW, SITE_S4_FAST, SITE_S4_SLOW, SITE_S5_FAST, SITE_S5_SLOW, SITE_S6_BIZ,
 } from './templates';

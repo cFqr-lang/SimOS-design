@@ -3,7 +3,7 @@
  * PTE 仅存 { vpn, pfn, refCount, zoneTag }，地址翻译严格使用 PA = PTE[floor(VA/4096)].pfn*4096 + (VA%4096)。
  */
 // 页表项类型与页大小常量导入：本模块只处理虚拟页号与物理片号映射，不感知寿命推断细节。
-import type { PageTableEntry, ZoneId } from '../types';
+import type { PageTableEntry, ZoneId } from '../../../../01_组长_架构与内核/src/core/types';
 import { PAGE_SIZE } from './zone';
 
 // 进程私有虚拟页号段从 1 起（vpn=0 留作非映射哨兵），上界 399999 与内核段严格不重叠。

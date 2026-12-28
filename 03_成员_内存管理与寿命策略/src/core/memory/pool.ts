@@ -3,7 +3,7 @@
  * 统一封装公共 FreePool、G3 各区私有 privateFreePfns 与基础设施借用集合，owner 数组只存整数编码。
  */
 // 仅依赖 ZoneId 类型与区下标换算工具，物理池本身不做寿命推断，职责严格限定在片源分配与原路归还。
-import type { ZoneId } from '../types';
+import type { ZoneId } from '../../../../01_组长_架构与内核/src/core/types';
 import { findZoneIndex, type ZoneRuntime } from './zone';
 
 // 三种互斥池模式：GLOBAL 全局混放基线（owner=-2）、G3_QUOTA 固定私有配额、LIFETIME_ZONES 零预留共享公共池。
@@ -16,6 +16,28 @@ function smallestOf(set: Set<number>): number | null {
     if (best === null || value < best) best = value;
   }
   return best;
+}
+
+/**
+ * 从 preferredStart 起按“地址不减、到末尾回绕”的顺序找第一个空闲 PFN。
+ *
+ * Next Fit 不仅要在半满 Slab 页之间循环搜索，新建页从 FreePool 领空片时也必须延续
+ * 同一游标；否则每次都拿最小 PFN 会把 Next Fit 偷偷退化成 First Fit。集合遍历顺序
+ * 不参与裁决，全部用整数比较，故结果与 Set 的插入历史无关。
+ */
+function firstAtOrAfter(set: Set<number>, preferredStart: number): number | null {
+  let firstAbove: number | null = null;
+  let smallestBelow: number | null = null;
+  for (const pfn of set) {
+    if (pfn >= preferredStart) {
+      // 位于起点之后的候选只保留数值最小者，避免排序整张池。
+      if (firstAbove === null || pfn < firstAbove) firstAbove = pfn;
+    } else if (smallestBelow === null || pfn < smallestBelow) {
+      // 回绕区单独记录最小值；只有起点之后没有任何空框时才使用它。
+      smallestBelow = pfn;
+    }
+  }
+  return firstAbove ?? smallestBelow;
 }
 
 // 取最小的 n 个 PFN：供跨区栈借用或整组公共池领取使用，数值升序排序保证确定性。
@@ -132,7 +154,7 @@ export class PagePool {
   }
 
   /** 领取单片业务/内核/（G4）栈新片，原子完成来源池移除 + 归属账本更新。 */
-  takeFrameFromPool(targetZone: ZoneId): number | null {
+  takeFrameFromPool(targetZone: ZoneId, preferredStart?: number): number | null {
     const zIdx = this.resolveZoneIdx(targetZone);
     if (this.poolMode === 'G3_QUOTA') {
       const zone = this.zones[zIdx];
@@ -146,8 +168,11 @@ export class PagePool {
       // G3 中 owner[pfn] 初始化后全生命周期不变，此处保持不动
       return pfn;
     }
-    // 非 G3 模式统一从公共 FreePool 领最小 PFN；先删除再改 owner，保证同一片不会被两个区同时领走。
-    const pfn = smallestOf(this.freeFrames);
+    // 非 G3 默认从公共 FreePool 领最小 PFN；Next Fit 传入游标时改为从该地址向后
+    // 环回找第一片空闲页。无论哪种选取方式都先删除再改 owner，防止重复领取。
+    const pfn = preferredStart === undefined
+      ? smallestOf(this.freeFrames)
+      : firstAtOrAfter(this.freeFrames, ((Math.trunc(preferredStart) % this.totalFrames) + this.totalFrames) % this.totalFrames);
     if (pfn === null) return null;
     this.freeFrames.delete(pfn);
     if (this.poolMode === 'GLOBAL') {

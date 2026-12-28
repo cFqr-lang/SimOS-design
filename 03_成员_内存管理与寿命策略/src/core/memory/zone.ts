@@ -3,7 +3,7 @@
  * 统一维护整数下标与字符串 ZoneId 的唯一换算、K=2/3/5 预设及区索引账本。
  */
 // LifeBucket 在此处仅作类型契约参考，运行时只用 ZoneConfig 等结构，故全部以 type 方式导入。
-import type { LifeBucket, SlabPageInfo, ZoneConfig, ZoneId } from '../types';
+import type { LifeBucket, SlabPageInfo, ZoneConfig, ZoneId } from '../../../../01_组长_架构与内核/src/core/types';
 
 // 物理页片固定 4096 字节，是所有槽位切分、页表偏移与字节守恒计算的基本单位。
 export const PAGE_SIZE = 4096;
