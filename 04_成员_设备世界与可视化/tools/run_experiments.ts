@@ -80,47 +80,49 @@ export interface RunJobsPoolDetailedResult {
 }
 
 /**
- * 将 tools/batch_worker.ts 用 esbuild 打包为 CJS 写到 os.tmpdir()（按源内容哈希命名，无时间戳、幂等复用）。
- * 同时哈希被直接依赖的核心入口源码，避免改动后误用旧缓存。
+ * 将指定 worker 入口（默认 tools/batch_worker.ts）用 esbuild 打包为单文件 CJS，并按产物内容 SHA-256 哈希
+ * 写入 os.tmpdir()（相同产物幂等复用、无时间戳）。
+ *
+ * 为什么按“esbuild 产物内容”而不是手写依赖路径列表算哈希：
+ * 历史版本手写 depsToHash 路径曾把 03/tools 与 01/src/world 错拼成 04 下路径，导致改动内核/策略/场景后
+ * 静默命中旧 Temp 缓存。esbuild 打包会把全部真实传递依赖内联进 code，对产物全文求 SHA-256 即可天然感知
+ * 01–04 任意依赖源码变化。
  */
-export function ensureWorkerBundlePath(): string {
-  const entry = path.join(MODULE_DIR, 'batch_worker.ts');
-  // 参与缓存键哈希的关键源码：worker 入口、先知桥接、先知策略与实验单局入口。
-  // 任一文件字节变动都会改变最终哈希，防止 worker 加载到修改前的旧 bundle。
-  const depsToHash = [
-    entry,
-    path.join(MODULE_DIR, 'g5_bridge.ts'),
-    path.join(MODULE_DIR, 'oracle_policy.ts'),
-    path.resolve(MODULE_DIR, '../src/world/batch_entry.ts'),
-  ];
+export function ensureWorkerBundlePathForEntry(entry: string): string {
+  const resolvedEntry = path.resolve(entry);
+  // bundle=true 把全量依赖内联成单文件（worker 独立加载无需再解析 TS import），write=false 先在内存取产物。
+  // platform=node 保留 Node 内置模块外置引用；format=cjs + .cjs 后缀绕开 Node24 对 ESM/TS worker 加载限制；
+  // target=node22 匹配当前运行时语法能力，logLevel=silent 保证打包日志不污染实验标准输出。
+  const built = buildSync({
+    entryPoints: [resolvedEntry],
+    bundle: true,
+    write: false,
+    platform: 'node',
+    format: 'cjs',
+    target: 'node22',
+    logLevel: 'silent',
+  });
+  const code = built.outputFiles[0]?.text;
+  if (!code) throw new Error(`esbuild 打包 ${resolvedEntry} 未产生输出`);
+
+  // 基于实际打包产物与格式版本盐串计算内容哈希：任一上游依赖改动都会产出新 digest。
   const hash = crypto.createHash('sha256');
-  for (const file of depsToHash) {
-    if (fs.existsSync(file)) hash.update(fs.readFileSync(file));
-  }
-  // 额外混入格式版本盐串，后续若调整打包方式可手动升盐使旧缓存自然失效。
-  hash.update('simos-batch-worker-v2.5.5-esbuild-cjs');
-  // 取 sha256 十六进制摘要前 16 位拼入临时文件名；不含时间戳，因此相同源码多次运行命中同一路径。
+  hash.update(code);
+  hash.update('\0simos-batch-worker-v2.5.5-esbuild-cjs');
   const digest = hash.digest('hex').slice(0, 16);
   const outPath = path.join(os.tmpdir(), `simos-batch-worker-${digest}.cjs`);
-  // 幂等复用：目标临时文件已存在则直接返回路径，不重复打包与写盘。
+  // 幂等复用：同内容产物已落盘时直接返回路径，不再重复写盘；不同产物自然落到新文件名。
   if (!fs.existsSync(outPath)) {
-    // bundle=true 把依赖内联成单文件（worker 独立加载无需再解析 TS import），write=false 先在内存取产物。
-    // platform=node 保留 Node 内置模块外置引用；format=cjs + .cjs 后缀绕开 Node24 对 ESM/TS worker 加载限制；
-    // target=node22 匹配当前运行时语法能力，logLevel=silent 保证打包日志不污染实验标准输出。
-    const built = buildSync({
-      entryPoints: [entry],
-      bundle: true,
-      write: false,
-      platform: 'node',
-      format: 'cjs',
-      target: 'node22',
-      logLevel: 'silent',
-    });
-    const code = built.outputFiles[0]?.text;
-    if (!code) throw new Error('esbuild 打包 batch_worker.ts 未产生输出');
     fs.writeFileSync(outPath, code, 'utf8');
   }
   return outPath;
+}
+
+/**
+ * 将 tools/batch_worker.ts 用 esbuild 打包为 CJS 写到 os.tmpdir()（按打包产物内容哈希命名，防依赖漏刷缓存）。
+ */
+export function ensureWorkerBundlePath(): string {
+  return ensureWorkerBundlePathForEntry(path.join(MODULE_DIR, 'batch_worker.ts'));
 }
 
 /**

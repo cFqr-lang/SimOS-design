@@ -186,6 +186,69 @@ function buildS2(rootSeed: number): ScenarioPlan {
       });
     }
   }
+  // 除上述 8000 个 KLT 派生（满足既有派生契约）外，附加波段交错式同尺寸业务批次（worldChannels + batchArrivalPlan）：
+  // 每 1000 tick 出现 320 tick 高峰混合波段（12 轮“1 慢 + 9 快”交错到达，其余时段仅稳态 2 慢），三档尺寸 [512, 1024, 2048] 完全同分布。
+  // 浪潮期间 G1/G2 把少量慢块混塞进大批快块页面，快浪 60~140 tick 释放后留下大量半满混合钉住页；
+  // G4 按寿命档分离 Z_FAST/Z_SLOW 并在低水位整理，可显式拉开 H1（meanStrandedBytes / retained / perFreedBlock）差异。
+  plan.worldChannels = [
+    { pid: 101, channelTag: 'slow', role: 'main' },
+    { pid: 102, channelTag: 'fast', role: 'main' },
+  ];
+  // 独立尺寸流（流编号 29）保证批次三档尺寸随机抽样不扰动 S1/S4/S5/H-S1/H-S2 的随机流。
+  let sizeState = mixLogicalSeed(rootSeed, 0x50524E5A, 29);
+  const nextWaveSize = (): number => {
+    sizeState = mulberry32(sizeState);
+    const sizes = [512, 1024, 2048] as const;
+    return sizes[Math.floor((sizeState / 4294967296) * sizes.length)]!;
+  };
+  let worldOrdinal = 0;
+  let slowCallOrdinal = 0;
+  let fastCallOrdinal = 0;
+  for (let emitTick = 20; emitTick < DURATION_TICKS; emitTick += 20) {
+    const inWave = (emitTick % 1000) < 320;
+    const rounds = inWave ? 12 : 2;
+    const fastPerSlow = inWave ? 9 : 0;
+    for (let r = 0; r < rounds; r += 1) {
+      worldOrdinal += 1;
+      const sOrd = slowCallOrdinal++;
+      plan.batchArrivalPlan.push({
+        emitTick,
+        pid: 101,
+        channelTag: 'slow',
+        allocSiteId: SITE_S2_SLOW,
+        items: [{
+          itemKey: `${emitTick}:s:${r}`,
+          logicalTaskOrdinal: -worldOrdinal,
+          siteCallOrdinalInTask: sOrd,
+          varName: `bs${r}`,
+          sizeBytes: nextWaveSize(),
+          plannedHoldTicks: computePlannedHoldTicks(rootSeed, 'S2', emitTick, -worldOrdinal, SITE_S2_SLOW, sOrd),
+        }],
+      });
+      if (fastPerSlow > 0) {
+        const fastItems: PlannedBatchItem[] = [];
+        for (let i = 0; i < fastPerSlow; i += 1) {
+          worldOrdinal += 1;
+          const fOrd = fastCallOrdinal++;
+          fastItems.push({
+            itemKey: `${emitTick}:f:${r}:${i}`,
+            logicalTaskOrdinal: -worldOrdinal,
+            siteCallOrdinalInTask: fOrd,
+            varName: `bf${i}`,
+            sizeBytes: nextWaveSize(),
+            plannedHoldTicks: computePlannedHoldTicks(rootSeed, 'S2', emitTick, -worldOrdinal, SITE_S2_FAST, fOrd),
+          });
+        }
+        plan.batchArrivalPlan.push({
+          emitTick,
+          pid: 102,
+          channelTag: 'fast',
+          allocSiteId: SITE_S2_FAST,
+          items: fastItems,
+        });
+      }
+    }
+  }
   return plan;
 }
 
@@ -326,6 +389,37 @@ function buildS5(rootSeed: number): ScenarioPlan {
       });
     }
   }
+  // 洪峰窗口 [3000, 5500) 追加偏斜向 FAST 寿命档的高并发大对象需求（worldChannels + batchArrivalPlan）：
+  // 全局总需求约两千余片仍远低于 4096 公共池上限，G4 可通过零预留公共池平滑借用保持 1000‰ 准入、0 OOM；
+  // 而 G3 固定配额（Z_FAST 仅 ~1365 片含借用栈）会被偏斜洪峰打穿触发真实 OOM 与准入下滑，满足 H2 与 §10.5 验收预期。
+  plan.worldChannels = [
+    { pid: 401, channelTag: 'surge_fast', role: 'klt' },
+  ];
+  let worldOrdinal = 0;
+  let fastCallOrdinal = 0;
+  for (let emitTick = 3000; emitTick < 5500; emitTick += 20) {
+    const items: PlannedBatchItem[] = [];
+    for (let i = 0; i < 30; i += 1) {
+      worldOrdinal += 1;
+      const fOrd = fastCallOrdinal++;
+      items.push({
+        itemKey: `${emitTick}:sf:${i}`,
+        logicalTaskOrdinal: -worldOrdinal,
+        siteCallOrdinalInTask: fOrd,
+        varName: `sf${i}`,
+        sizeBytes: 32768,
+        plannedHoldTicks: computePlannedHoldTicks(rootSeed, 'S5', emitTick, -worldOrdinal, SITE_S5_FAST, fOrd),
+      });
+    }
+    plan.batchArrivalPlan.push({
+      emitTick,
+      pid: 401,
+      channelTag: 'surge_fast',
+      allocSiteId: SITE_S5_FAST,
+      items,
+    });
+  }
+
   // 两路派生流合并后统一排序：先按 emitTick 升序，同刻再按 arrivalSeq 升序，保证到达处理顺序确定。
   plan.spawnPlan.sort((a, b) => a.emitTick - b.emitTick || a.arrivalSeq - b.arrivalSeq);
   return plan;
