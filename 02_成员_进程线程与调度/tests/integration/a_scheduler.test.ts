@@ -422,4 +422,193 @@ function blockerUcb(kernel: Kernel, utid: number): UCB {
   return kernel.threads.getUcb(utid)!;
 }
 
+describe('A 组差异化边界补充测试（v2.5.5）', () => {
+  it('backgroundDaemons 默认 true 在 tick=0 就位两个纯内核守护；传 false 使用零栈裸内核', () => {
+    // 第 1 步：默认参数创建内核（对应定稿 L1823 backgroundDaemons 默认 true），检查构造刚结束 tick=0 时的守护就位情况
+    const defaultKernel = new Kernel({ cpuCount: 2, totalFrames: 512 });
+    expect(defaultKernel.tick).toBe(0);
+    const initialKses = defaultKernel.threads.allKses();
+    const findDaemon = (name: string) =>
+      initialKses.find((k) => defaultKernel.processes.get(k.pid)?.programName === name && k.model === 'KTHREAD');
+    const flushDaemon = findDaemon('kflushd');
+    const reclaimDaemon = findDaemon('kreclaimd');
+    expect(flushDaemon).toBeDefined();
+    expect(reclaimDaemon).toBeDefined();
+    // 第 2 步：核对守护符合 KTHREAD 铁律（isKernelProcess=true、userStackBlockId=0、占 4 片内核栈）
+    for (const daemon of [flushDaemon!, reclaimDaemon!]) {
+      expect(daemon.userStackBlockId).toBe(0);
+      expect(defaultKernel.processes.get(daemon.pid)!.isKernelProcess).toBe(true);
+      expect(defaultKernel.memory.getBlock(daemon.kernelStackBlockId)!.pfns.length).toBe(4);
+    }
+
+    // 第 3 步：backgroundDaemons=false 必须给全回收测试留出零栈基线的裸内核夹具
+    const bareKernel = new Kernel({ cpuCount: 2, totalFrames: 512, backgroundDaemons: false });
+    expect(bareKernel.threads.allKses()).toHaveLength(0);
+    expect(bareKernel.processes.all()).toHaveLength(0);
+    expect(bareKernel.getMetricsSnapshot().kernelStackPagesUsed).toBe(0);
+  });
+
+  it('非阻塞 IO_READ 缓存未命中返回 EAGAIN(-11)，不进入 DISK_IO 阻塞且不提交磁盘请求', () => {
+    const kernel = new Kernel({ cpuCount: 1, totalFrames: 256, backgroundDaemons: false });
+    const pcb = kernel.createProcess('nb_app', 61, 5, { pureCarrier: true });
+    kernel.terminateKse(pcb.kseIds[0]!); // 终止主 KSE，避免干扰对单一执行流 I/O 中断计数的观察
+    const script: MicroInstr[] = [
+      { op: 'OPEN', fileKey: 'nb_uncached_unique_file', saveFdAs: 'fd' },
+      { op: 'IO_READ', fdVar: 'fd', size: 4096, nonBlock: true, saveResultAs: 'nbRet' },
+      { op: 'LOOP', times: 60, body: [{ op: 'TOUCH', varName: 'z' }] },
+    ];
+    kernel.loadScript('nb_script', script);
+    const kseId = kernel.createKlt(61, 'nb_script');
+    const kse = kernel.threads.getKse(kseId)!;
+
+    // 逐 tick 推进并记录是否曾落入 DISK_IO 阻塞及结果写入时刻
+    let sawDiskIoBlock = false;
+    let sawResultTick = -1;
+    for (let t = 0; t < 400; t += 1) {
+      kernel.step(1);
+      if (kse.blockReason === 'DISK_IO') sawDiskIoBlock = true;
+      if (kse.execContext.localVars.has('nbRet') && sawResultTick === -1) sawResultTick = t;
+    }
+
+    // 定稿 L363：nonBlock=true 未命中直接返回 EAGAIN(-11)，不分配新缓存块、不提交磁盘 I/O（所以 IRQ1 中断数应保持 0）
+    expect(sawDiskIoBlock).toBe(false);
+    expect(sawResultTick).toBeGreaterThanOrEqual(0);
+    expect(kse.execContext.localVars.get('nbRet')).toBe(-11);
+    expect(kernel.getMetricsSnapshot().interruptCount).toBe(0);
+    expect(kernel.verify()).toEqual([]);
+  });
+
+  it('pinUserBuf=true 搭配 nonBlock=true 强制阻塞到 IRQ1，完成后 dmaPinCount 精确归零', () => {
+    const kernel = new Kernel({ cpuCount: 1, totalFrames: 256, backgroundDaemons: false });
+    const pcb = kernel.createProcess('dma_app', 62, 5, { pureCarrier: true });
+    kernel.terminateKse(pcb.kseIds[0]!);
+    const script: MicroInstr[] = [
+      { op: 'OPEN', fileKey: 'dma_pin_file_a', saveFdAs: 'fd' },
+      { op: 'MALLOC', size: 8192, saveAs: 'buf' },
+      { op: 'IO_READ', fdVar: 'fd', size: 8192, nonBlock: true, pinUserBuf: true, userBufVar: 'buf', saveResultAs: 'doneRet' },
+      { op: 'LOOP', times: 40, body: [{ op: 'TOUCH', varName: 'z' }] },
+    ];
+    kernel.loadScript('dma_script', script);
+    const kseId = kernel.createKlt(62, 'dma_script');
+    const kse = kernel.threads.getKse(kseId)!;
+
+    // 记录申请到的用户缓冲块 ID、期间最大钉页计数以及是否进入过磁盘阻塞
+    let bufBlockId = 0;
+    let maxPinCount = 0;
+    let sawDiskIoBlock = false;
+    for (let t = 0; t < 600; t += 1) {
+      kernel.step(1);
+      if (bufBlockId === 0 && kse.execContext.localVars.has('buf')) {
+        bufBlockId = Number(kse.execContext.localVars.get('buf'));
+      }
+      if (bufBlockId > 0) {
+        maxPinCount = Math.max(maxPinCount, kernel.memory.getBlock(bufBlockId)!.dmaPinCount);
+      }
+      if (kse.blockReason === 'DISK_IO') sawDiskIoBlock = true;
+    }
+
+    // 定稿 L363：pinUserBuf=true 且缓冲句柄有效时忽略 nonBlock=true 强制阻塞；IRQ1 后解钉次数必须与钉页次数对称归零
+    expect(bufBlockId).toBeGreaterThan(0);
+    expect(sawDiskIoBlock).toBe(true);
+    expect(maxPinCount).toBe(1);
+    expect(kernel.memory.getBlock(bufBlockId)!.dmaPinCount).toBe(0);
+    expect(kse.execContext.localVars.has('doneRet')).toBe(true);
+    expect(kernel.verify()).toEqual([]);
+  });
+
+  it('DMA 发起 ULT 在 IRQ1 完成前中途退出：解钉与延迟回收不遗漏、宿主 KSE 不被永久卡死', () => {
+    const kernel = new Kernel({ cpuCount: 1, totalFrames: 256, backgroundDaemons: false });
+    const pcb = kernel.createProcess('dma_exit_app', 63, 5, { pureCarrier: true });
+    const hostId = pcb.kseIds[0]!;
+    const host = kernel.threads.getKse(hostId)!;
+    host.ultDispatcherPid = 63;
+    const script: MicroInstr[] = [
+      { op: 'OPEN', fileKey: 'dma_pin_file_exit', saveFdAs: 'fd' },
+      { op: 'MALLOC', size: 8192, saveAs: 'buf' },
+      { op: 'IO_READ', fdVar: 'fd', size: 8192, nonBlock: false, pinUserBuf: true, userBufVar: 'buf', saveResultAs: 'doneRet' },
+    ];
+    kernel.loadScript('dma_exit_script', script);
+    const utid = kernel.createUlt(63, hostId, 'dma_exit_script');
+    const ucb = kernel.threads.getUcb(utid)!;
+
+    // 推进到 ULT 真正进入磁盘 DMA 阻塞态（拿到缓冲块 ID），然后在 IRQ1 前终止该发起者
+    let bufBlockId = 0;
+    let startedIo = false;
+    for (let t = 0; t < 300; t += 1) {
+      kernel.step(1);
+      if (bufBlockId === 0 && ucb.execContext.localVars.has('buf')) {
+        bufBlockId = Number(ucb.execContext.localVars.get('buf'));
+      }
+      if (ucb.blockReason === 'DISK_IO') {
+        startedIo = true;
+        break;
+      }
+    }
+    expect(startedIo).toBe(true);
+    kernel.terminateUcb(utid);
+    kernel.step(400); // 留出充足时间让原磁盘请求到期、IRQ1 完成解钉并处理延迟回收
+
+    const block = kernel.memory.getBlock(bufBlockId);
+    if (block) expect(block.dmaPinCount).toBe(0);
+    expect(kernel.memory.getDeferredBlockCount()).toBe(0);
+    // 宿主不得持续指向一个已退出 UCB 并永久停留在连带阻塞中
+    expect(host.state === 'BLOCKED' && host.blockedOnBehalfOfUtid === utid).toBe(false);
+    expect(kernel.verify()).toEqual([]);
+  });
+
+  it('KSE 单独在核上执行 YIELD：不新增内核切换计数与切换债务（定稿 L1839）', () => {
+    const kernel = new Kernel({ cpuCount: 1, quantumTicks: 20, totalFrames: 128, backgroundDaemons: false });
+    const pcb = kernel.createProcess('y_app', 64, 5, { pureCarrier: true });
+    kernel.terminateKse(pcb.kseIds[0]!); // 保证无任何其它就绪 KSE 竞争
+    kernel.loadScript('y_script', [
+      { op: 'LOOP', times: 80, body: [{ op: 'TOUCH', varName: 'y' }, { op: 'YIELD' }] },
+    ]);
+    const kseId = kernel.createKlt(64, 'y_script');
+    const kse = kernel.threads.getKse(kseId)!;
+    for (let t = 0; t < 80 && kse.kernelDebtTicks > 0; t += 1) kernel.step(1);
+    expect(kse.kernelDebtTicks).toBe(0);
+
+    // 定稿 L1839：KSE 执行 YIELD 让出剩余预算但不进内核切换计数；无竞争者时债务和切换数均不应增加
+    const switchCountBefore = kernel.getMetricsSnapshot().contextSwitchCount;
+    const debtTotalBefore = kernel.getMetricsSnapshot().kernelDebtTicksTotal;
+    kernel.step(400);
+    expect(kernel.getMetricsSnapshot().contextSwitchCount).toBe(switchCountBefore);
+    expect(kernel.getMetricsSnapshot().kernelDebtTicksTotal).toBe(debtTotalBefore);
+    expect(kernel.verify()).toEqual([]);
+  });
+
+  it('双 Kernel 实例并发零串扰：交替 step 与独立连续 step 的指标快照完全一致', () => {
+    // 第 1 步：同一执行序列分别用“两实例交替逐 tick 推进”和“各自一次性连续推进”跑两遍，快照必须逐字节一致
+    const runPair = (interleave: boolean): string => {
+      const first = new Kernel({ cpuCount: 2, totalFrames: 512, rootSeed: 777 });
+      const second = new Kernel({ cpuCount: 2, totalFrames: 512, rootSeed: 777 });
+      first.createProcess('pa', 100, 5);
+      second.createProcess('pb', 100, 5);
+      first.loadScript('spin', [{ op: 'LOOP', times: 3000, body: [{ op: 'TOUCH', varName: 'x' }] }]);
+      second.loadScript('spin', [{ op: 'LOOP', times: 3000, body: [{ op: 'TOUCH', varName: 'x' }] }]);
+      first.createKlt(100, 'spin');
+      second.createKlt(100, 'spin');
+      if (interleave) {
+        for (let t = 0; t < 300; t += 1) {
+          first.step(1);
+          second.step(1);
+        }
+      } else {
+        first.step(300);
+        second.step(300);
+      }
+      return JSON.stringify([first.getMetricsSnapshot(), second.getMetricsSnapshot()]);
+    };
+    expect(runPair(true)).toBe(runPair(false));
+
+    // 第 2 步：一个实例推进 500 tick，绝不改变另一个未推进实例的指标快照（禁全局可变状态）
+    const idleKernel = new Kernel({ cpuCount: 2, totalFrames: 512, rootSeed: 42 });
+    const busyKernel = new Kernel({ cpuCount: 2, totalFrames: 512, rootSeed: 99 });
+    busyKernel.createProcess('ba', 5, 5);
+    busyKernel.step(500);
+    const freshKernel = new Kernel({ cpuCount: 2, totalFrames: 512, rootSeed: 42 });
+    expect(idleKernel.getMetricsSnapshot()).toEqual(freshKernel.getMetricsSnapshot());
+  });
+});
+
 
