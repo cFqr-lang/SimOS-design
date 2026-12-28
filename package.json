@@ -2,6 +2,7 @@
   "name": "simos",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
   "description": "SimOS 可视化交互式操作系统仿真软件（Electron + TypeScript）",
   "main": "electron/main.cjs",
   "engines": {
