@@ -2,16 +2,73 @@
 
 负责系统架构、公共接口契约、内核总装、确定性无头批处理、跨机一致性自检、边界隔离检查、质量门禁和 Electron 桌面启动与打包接入。
 
-## 目录约定
+## 模块移交说明（按四人工作包划分）
 
-- `electron/` Electron 主进程 `main.cjs`、preload 和窗口生命周期
-- `src/core/` 纯 TypeScript 内核总装、公共类型、调度、内存、设备和同步原语
-- `src/world/` 场景入口、无头批处理入口 `batch_entry.ts` 与自检共享实现 `selfcheck.ts`
-- `src/ui/` UI 集成入口和只读快照适配
-- `tools/` 无头实验跑批器 `run_experiments.ts`、worker 子线程 `batch_worker.ts`、矩阵/SVG/报告纯函数 `experiment_matrix.ts`、G5 桥 `g5_bridge.ts` 与先知参考路由 `oracle_policy.ts`
-- `experiments/` 冻结实验矩阵配置 `default_matrix.json`（每种子 77 组合，30 种子 2310 局 / 20 种子 1540 局）
-- `scripts/` CLI 薄包装、自检、边界检查、Electron 开发启动与一键门禁 `verify.mjs`
-- `tests/` 集成测试、确定性测试、边界盲测与跨模块回归测试
+按照仓库根《技术选型与四人分工.md》的工作包职责，属于另外三位成员职责的模块源码与专项测试**已从 01 移出**，放到各自对应的成员目录中，由各成员在自己的目录里继续阅读、调整和修改。各目录保留原工程相对路径作为**镜像路径**（例如 `03_成员_内存管理与寿命策略/src/core/memory/manager.ts` 对应合并后的 `src/core/memory/manager.ts`），方便日后直接合并回同一棵工程目录树。
+
+### 各目录当前负责的文件
+
+- **`01_组长_架构与内核`（本目录，保留）**：
+  - 公共契约与总装：`src/core/types.ts`、`prng.ts`、`kernel.ts`
+  - Electron 主进程与 IPC 边界：`electron/main.cjs`、`electron/preload.cjs`
+  - 无头批处理单局入口与确定性：`src/world/batch_entry.ts`、`batch_types.ts`、`fingerprint.ts`、`selfcheck.ts`
+  - 门禁与启动脚本：`scripts/check_boundaries.mjs`、`dev-electron.mjs`、`dev_electron.py`、`selfcheck.ts`、`verify.mjs`
+  - 集成与契约测试：`tests/integration/contract.test.ts`、`determinism.test.ts`、`boundary.test.mjs`、`experiment_and_wiring.test.ts`、`integration.test.ts`
+  - 构建与最终打包配置：`package` 外层配置以外的 `vite.config.ts`、`tsconfig.json`、`index.html`、`electron-builder.yml`、`afterPack.cjs`、`.gitignore`、`.dockerignore`
+- **`02_成员_进程线程与调度`（6 个文件）**：
+  - `src/core/process.ts`、`threads.ts`、`scheduler.ts`、`ult_dispatch.ts`、`sync_ipc.ts`
+  - `tests/integration/a_scheduler.test.ts`
+- **`03_成员_内存管理与寿命策略`（22 个文件）**：
+  - `src/core/memory.ts` 与 `src/core/memory/` 下 8 个文件（`manager/pool/zone/slab/pagetable/defrag/invariants/metrics.ts`）
+  - `src/core/policy.ts` 与 `src/core/policy/` 下 7 个文件（`engine/inferencer/lifecycle_monitor/preset_types/presets/profile_store/router.ts`）
+  - 策略对照实验：`tools/oracle_policy.ts`、`tools/g5_bridge.ts`
+  - 专项测试：`tests/integration/b_memory.test.ts`、`c_policy.test.ts`、`memory_runtime.test.ts`
+- **`04_成员_设备世界与可视化`（25 个文件）**：
+  - 设备与系统调用：`src/core/devices.ts`、`syscall.ts` 及 `src/core/runtime/`（`natural_free/spawn_queue/world_bridge.ts`）
+  - 解释器与场景：`src/world/interpreter.ts`、`templates.ts`、`scenarios.ts`、`planned_hold.ts`、`scenario_types.ts`
+  - UI 前端：`src/ui/` 下全部 9 个文件（`main.ts`、`view1~3.ts`、`matrixCanvas.ts`、`charts.ts`、`native_api.ts`、`snapshot_adapter.ts`、`style.css`）
+  - 实验矩阵与跑批输出：`tools/run_experiments.ts`、`batch_worker.ts`、`experiment_matrix.ts`、`scripts/run_experiments.ts`、`experiments/default_matrix.json`
+  - 专项测试：`tests/integration/interpreter.test.ts`
+
+### 成员修改与回收合并约定
+
+1. 各成员只在**自己目录**内修改自己工作包的文件，路径保持上面的相对镜像结构不变，不要另建 `package.json`，也不要另改 `src/core/types.ts`（公共类型改动统一向组长提申请）。
+2. 移交期间四个目录单独拆开**不能直接编译运行**，因为各模块之间通过相对路径互相 import（例如 `kernel.ts` 引用 `./memory`、`./scheduler` 等）。成员单独开发时如需本地编译调试，可临时把 01 的公共部分拷到自己目录调试，但**正式提交只提交自己工作包名下的文件**。
+3. 各成员改完确认后，把各自目录的镜像文件合并回 01（或仓库根同一棵工程树）即可恢复完整可运行工程。合并回 01 后在仓库根 PowerShell 执行：
+
+   ```powershell
+   # 把 02 / 03 / 04 三个成员目录下的镜像子目录（src、tests、tools 等）覆盖合并回 01
+   $target = '.\01_组长_架构与内核'
+   foreach ($member in @('.\02_成员_进程线程与调度', '.\03_成员_内存管理与寿命策略', '.\04_成员_设备世界与可视化')) {
+     Get-ChildItem -LiteralPath $member -Recurse -File | Where-Object { $_.Name -ne '.gitkeep' } | ForEach-Object {
+       $rel = $_.FullName.Substring((Resolve-Path $member).Path.Length + 1)
+       $dst = Join-Path $target $rel
+       New-Item -ItemType Directory -Path (Split-Path $dst) -Force | Out-Null
+       Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
+     }
+   }
+
+   # 合并回来后运行完整四步门禁与自检（即下方命令清单①~⑥）
+   node .\01_组长_架构与内核\scripts\verify.mjs
+   npx tsx .\01_组长_架构与内核\scripts\selfcheck.ts
+   ```
+
+   合回后即为移交前已验证的状态：四步门禁全绿（Vitest 10 文件 87/87 通过、边界 AST 与 `tsc` 零报错、`vite build` 成功），跨机自检指纹固定为 `ec2273ec79bb3880` / `88bd4037b245a1eb` / `bb5724e3b9ba5c07`。
+
+---
+
+## 目录约定（合并回 01 后的工程结构）
+
+- `electron/` Electron 主进程 `main.cjs`、preload 和窗口生命周期（01 维护）
+- `src/core/` 内核总装 `kernel.ts` 与公共类型 `types.ts`（01）+ 调度/线程/同步模块（02 合并进来）+ 内存与策略模块（03 合并进来）+ 设备与系统调用模块（04 合并进来）
+- `src/world/` 无头批处理单局入口与自检共享实现（01）+ 解释器与场景生成（04 合并进来）
+- `src/ui/` UI 三视图、矩阵画布与样式（由 04 合并进来）
+- `tools/` 无头实验跑批器与 worker（由 04 合并进来）+ G5 桥与先知参考路由（由 03 合并进来）
+- `experiments/` 冻结实验矩阵配置 `default_matrix.json`（由 04 维护与合并）
+- `scripts/` 门禁/自检/开发启动脚本（01 维护）+ 跑批 CLI 包装 `run_experiments.ts`（由 04 合并进来）
+- `tests/` 集成/契约/边界测试（01 维护）+ 调度、内存、策略、解释器专项测试（02/03/04 合并进来）
+
+> 注意：下面“从仓库根目录直接复制可跑的命令清单”中的路径均以**合并回 01 后**的完整工程为准（例如 `tools/run_experiments.ts` 在合并前实际位于 `04_成员_设备世界与可视化/tools/run_experiments.ts`）。
 
 ---
 
