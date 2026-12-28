@@ -287,72 +287,6 @@ h1, h2, h3, p { margin: 0; }
   white-space: nowrap;
 }
 
-.cpu-panel {
-  flex: 0 0 auto;
-  padding: 4px 8px 6px;
-}
-
-.cpu-topline {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 4px;
-}
-
-#compact-status {
-  font-size: 11px;
-  color: var(--muted);
-}
-#compact-status[data-active="true"] {
-  color: #7DD3FC;
-  font-weight: 600;
-}
-
-.cpu-slots {
-  display: grid;
-  grid-template-columns: repeat(8, minmax(100px, 1fr));
-  /* 固定每一行网格高度，杜绝欠账文字有无引起整排面板上下跳动 */
-  grid-auto-rows: 52px;
-  gap: 5px;
-}
-
-.cpu-card {
-  border: 1px solid #2A3856;
-  background: #101829;
-  border-radius: 5px;
-  padding: 3px 6px;
-  /* 卡片高度锁死为 52px，不随内容行数在 41~52px 之间伸缩 */
-  height: 52px;
-  min-height: 52px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 1px;
-  overflow: hidden;
-}
-
-.cpu-card.is-idle { border-color: #22304A; background: #0E1524; }
-.cpu-card.is-debt { border-color: rgba(56, 189, 248, 0.65); }
-.cpu-card-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 4px;
-  font-size: 11.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-}
-.cpu-card-sub {
-  font-size: 10.5px;
-  color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-/* 第三行欠账文字即使为空字符串也固定保留 14px 行高，避免有/无欠账时高度来回跳 14px */
-.cpu-debt-text { color: #7DD3FC; font-size: 10.5px; height: 14px; line-height: 14px; flex-shrink: 0; white-space: nowrap; overflow: hidden; }
-
 /* 时钟数字预留固定宽度并使用等宽数字，防止位数增加时把右侧提示或按钮左右顶动 */
 #v1-tick {
   display: inline-block;
@@ -388,7 +322,7 @@ h1, h2, h3, p { margin: 0; }
 #m-freepool { min-width: 20ch; }
 
 .alarm-badge {
-  margin-left: auto;
+  margin-left: 4px;
   background: #FEE2E2;
   color: #B91C1C;
   border: 1px solid #EF4444;
@@ -1490,8 +1424,62 @@ table.data-table {
   height: 140px;
 }
 
+/* 底部指标条右侧极窄单行 CPU 核指示灯（总高 <= 22px，方便演示世界通道实体不占用 CPU 核） */
+.cpu-lamps {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  overflow: hidden;
+}
+.cpu-lamp {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-family: Consolas, monospace;
+  font-size: 10.5px;
+  border: 1px solid #CBD5E1;
+  background: #F8FAFC;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.cpu-lamp.is-busy {
+  background: #DCFCE7;
+  border-color: #86EFAC;
+  color: #047857;
+  font-weight: 600;
+}
+
+/* 视图三离线页置换六算法实验室 */
+.pr-lab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+}
+.pr-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.pr-seq-label input { width: 220px; font-family: Consolas, monospace; }
+#pr-frames-input { width: 58px; }
+.pr-grids {
+  display: grid;
+  grid-template-columns: 1.05fr 0.95fr;
+  gap: 10px;
+  align-items: start;
+}
+.pr-card { overflow: hidden; }
+.pr-card .table-wrap { max-height: 280px; overflow: auto; }
+
 @media (max-width: 1320px) {
   .workbench-grid { grid-template-columns: 235px minmax(350px, 1fr) 280px; }
   .lab-bottom-grid { grid-template-columns: 1fr; }
+  .pr-grids { grid-template-columns: 1fr; }
   .brand-sub { display: none; }
 }

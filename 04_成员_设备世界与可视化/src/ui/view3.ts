@@ -4,12 +4,23 @@ import { UI_POLICY_GROUP_IDS, getPolicyPreset } from '../../../03_成员_内存�
 import { SCENARIO_IDS } from '../world/scenario_types';
 import type { ScenarioId } from '../world/scenario_types';
 import { buildScenarioPlan, getScenarioName } from '../world/scenarios';
-import * as echarts from 'echarts';
+import * as echarts from 'echarts/core';
+import type { ECharts, EChartsCoreOption } from 'echarts/core';
+import { LineChart } from 'echarts/charts';
+import { GridComponent, LegendComponent, LegendScrollComponent, TooltipComponent } from 'echarts/components';
+import { CanvasRenderer } from 'echarts/renderers';
+import {
+  PAGE_REPLACEMENT_POLICIES, isOfflinePageReplacementPolicy, simulatePageReplacement,
+  type PageReplacementPolicy, type PageReplacementResult,
+} from '../../../03_成员_内存管理与寿命策略/src/core/memory';
 import { drawMatrix } from './matrixCanvas';
 import {
   buildCsv, el, mustEl, saveTextContent, setText, showGlobalToast,
 } from './native_api';
 import type { SaveOutcome } from './native_api';
+
+// 按需注册 ECharts 折线图、直角坐标系、提示框、可滚动图例与 Canvas 渲染器，显著缩减前端打包体积
+echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, LegendScrollComponent, CanvasRenderer]);
 
 // 单个时间序列采样点结构：记录同一 tick 下左右两侧用于四张曲线图的核心指标原始数值
 interface CompareSample {
@@ -28,11 +39,11 @@ interface CompareSample {
   rightSlab: number;
 }
 
-// 对比表指标行定义结构：声明行键名、中文标签、取值函数、显示格式函数与可选的差值格式函数
+// 对比表指标行定义结构：声明行键名、中文标签、取值函数（free 为可选实时余量，禁止用 || 吞掉 0 值）、显示格式函数与差值格式函数
 interface MetricRowDef {
   key: string;
   label: string;
-  value: (m: MetricsSnapshot, free: number) => number;
+  value: (m: MetricsSnapshot, free?: number) => number;
   format: (v: number) => string;
   formatDiff?: (d: number) => string;
 }
@@ -56,9 +67,10 @@ const permilleFmt = (v: number): string => `${(v / 10).toFixed(1)}% (${Math.roun
 // 实时对比表指标全集（20 项，全部取自 MetricsSnapshot 真实字段；行 ID v3-row-<key> 与导出 CSV 同步生成）
 // 标签后缀标明方向：↑ 越高越好、↓ 越低越好；切换对照组时按左/右所属指标理解，不单凭方向判定优劣。
 const METRIC_ROWS: readonly MetricRowDef[] = [
-  { key: 'freePoolFrames', label: 'FreePool 剩余片（瞬时）', value: (m, free) => free || m.freePoolFrames, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  // 用空值合并 ?? 严格区分 undefined 与合法数值 0，避免公共池真正耗尽到 0 时退回旧值掩盖归零瞬间
+  { key: 'freePoolFrames', label: 'FreePool 剩余片（瞬时）', value: (m, free) => free ?? m.freePoolFrames, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
   { key: 'avgFreePoolPermille', label: '时间平均 FreePool 水位（越高空闲余量越足 ↑）', value: (m) => m.avgFreePoolPermille, format: permilleFmt, formatDiff: permilleDiff },
-  { key: 'poolEmptyTimePermille', label: '公共池耗尽时间占比（越低越不缺片 ↓）', value: (m) => m.poolEmptyTimePermille, format: permilleFmt, formatDiff: permilleDiff },
+  { key: 'poolEmptyTimePermille', label: '公共池耗尽时间占比（G3 空闲在私有池，不计入公共池 ↓）', value: (m) => m.poolEmptyTimePermille, format: permilleFmt, formatDiff: permilleDiff },
   { key: 'admissionRatePermille', label: '准入率 admissionRatePermille（越高越好 ↑）', value: (m) => m.admissionRatePermille, format: permilleFmt, formatDiff: permilleDiff },
   { key: 'initialStarveCount', label: '初始饥饿次数 initialStarveCount（越低越好 ↓）', value: (m) => m.initialStarveCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
   { key: 'oomRejectCount', label: '累计 OOM 拒绝 oomRejectCount（越低越好 ↓）', value: (m) => m.oomRejectCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
@@ -84,12 +96,17 @@ function signedInt(v: number): string {
   return n > 0 ? `+${n}` : String(n);
 }
 
-// 生成策略下拉框的选项 HTML：value 为完整策略组编号，显示短标签与编号，title 悬浮显示完整名称
+// 生成策略下拉框的选项 HTML：value 保持完整策略组编号；教学基线与先知参考附加可见说明后缀防与正式方案混读
 function policyOptionsHtml(): string {
   return UI_POLICY_GROUP_IDS.map((id) => {
     const p = getPolicyPreset(id);
-    // 下拉项 value 用完整策略组编号，可见文本为“短标签 · 编号”，悬浮 title 显示完整名称
-    return `<option value="${p.groupId}" title="${p.label}">${p.shortLabel} · ${p.groupId}</option>`;
+    let suffix = '';
+    if (p.groupId === 'C1_NF' || p.groupId === 'C2_WF' || p.groupId === 'C3_QF') {
+      suffix = '（教学基线·不计入77局矩阵）';
+    } else if (p.groupId === 'G5_ORACLE') {
+      suffix = '（离线先知参考）';
+    }
+    return `<option value="${p.groupId}" title="${p.label}">${p.shortLabel} · ${p.groupId}${suffix}</option>`;
   }).join('');
 }
 
@@ -142,13 +159,14 @@ export const VIEW3_HTML = `
         <div class="subtab-bar inline">
           <button id="tab-v3-charts" type="button" class="subtab-btn active">实时对比曲线（4 图）</button>
           <button id="tab-v3-table" type="button" class="subtab-btn">指标对比明细表（20 项）</button>
+          <button id="tab-v3-replacement" type="button" class="subtab-btn">③ 页置换六算法实验室</button>
         </div>
         <span class="muted" style="font-size:11px">点击图例可显隐曲线 · 严格同源整数 tick</span>
       </div>
 
       <div id="v3-pane-charts" class="v3-charts-grid">
         <section class="panel chart-card">
-          <div class="panel-header compact"><h2>① FreePool 剩余片数曲线</h2><span class="muted" style="font-size:11px">0~4096 片</span></div>
+          <div class="panel-header compact"><h2>① FreePool 剩余片数曲线</h2><span class="muted" style="font-size:11px">0~4096 片（G3 空闲在各区私有池）</span></div>
           <div class="chart-canvas-wrap"><div id="v3-chart-1" data-testid="v3-chart-1" class="echarts-host"></div></div>
           <div id="v3-legend-1" class="chart-legend"></div>
         </section>
@@ -183,6 +201,83 @@ export const VIEW3_HTML = `
             </thead>
             <tbody id="v3-table-body"></tbody>
           </table>
+        </div>
+      </div>
+
+      <!-- 纯离线经典页置换六算法对比实验子页（X-03-01 教学可视化模块，绝不接入在线 Kernel 分配路由） -->
+      <div id="v3-pane-replacement" class="pr-lab-pane" hidden>
+        <div class="pr-controls">
+          <span class="tag-badge" title="仅用于经典算法教学演示，不参与 Kernel 在线选区">纯离线教学实验 · OPT 仅作理论下界参考</span>
+          <label class="cfg-item">预设序列
+            <select id="pr-preset-select" aria-label="预设页引用串">
+              <option value="1,2,3,4,1,2,5,1,2,3,4,5">教材经典（12 步）</option>
+              <option value="7,0,1,2,0,3,0,4,2,3,0,3,2,1,2,0,1,7,0,1">局部性基准（20 步）</option>
+              <option value="1,2,3,4,1,2,5,1,2,3,4,5" data-frames="4">Belady 异常验证（4 框）</option>
+            </select>
+          </label>
+          <label class="cfg-item pr-seq-label">引用串
+            <input id="pr-seq-input" type="text" value="1,2,3,4,1,2,5,1,2,3,4,5" aria-label="自定义页号序列" />
+          </label>
+          <label class="cfg-item">物理框数
+            <input id="pr-frames-input" type="number" min="1" max="16" value="3" aria-label="物理页框数" />
+          </label>
+          <button id="btn-pr-run" type="button" class="primary">▶ 运行六算法对比</button>
+          <label class="cfg-item" style="margin-left:auto">查看逐步轨迹
+            <select id="pr-trace-policy" aria-label="选择展示逐步轨迹的算法">
+              <option value="LRU">LRU（最近最久未用）</option>
+              <option value="CLOCK">CLOCK（二次机会时钟）</option>
+              <option value="FIFO">FIFO（先进先出）</option>
+              <option value="LFU">LFU（最少访问频次）</option>
+              <option value="MFU">MFU（最多访问频次）</option>
+              <option value="OPT">OPT（离线最优参考）</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="pr-grids">
+          <section class="panel pr-card">
+            <div class="panel-header compact">
+              <h2>六算法命中率与缺页次数对比</h2>
+              <span id="pr-summary-meta" class="muted" style="font-size:11px">—</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>算法</th>
+                    <th>属性</th>
+                    <th>命中</th>
+                    <th>缺页</th>
+                    <th>换出</th>
+                    <th>缺页率</th>
+                    <th>命中率</th>
+                  </tr>
+                </thead>
+                <tbody id="pr-summary-body"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="panel pr-card">
+            <div class="panel-header compact">
+              <h2 id="pr-trace-title">逐步装入与淘汰轨迹</h2>
+              <span class="muted" style="font-size:11px">点击左侧算法行也可切换轨迹</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>步</th>
+                    <th>页号</th>
+                    <th>结果</th>
+                    <th>淘汰页</th>
+                    <th>驻留物理框内容</th>
+                  </tr>
+                </thead>
+                <tbody id="pr-trace-body"></tbody>
+              </table>
+            </div>
+          </section>
         </div>
       </div>
     </div>
@@ -246,9 +341,12 @@ export class CompareView {
   private tableRowNodes = new Map<string, { left: HTMLElement; right: HTMLElement; diff: HTMLElement; rel: HTMLElement }>();
   private legendNodes = new Map<string, { value: HTMLElement; base: string }>();
   // ECharts 实例缓存（四张图各一个）与下次绘制是否强制全量重置标志（全量重置才清空图例显隐状态）
-  private charts: echarts.ECharts[] = [];
+  private charts: ECharts[] = [];
   private chartsResizeObserver: ResizeObserver | null = null;
+  private resizeRafId = 0;
   private chartsNeedFullReset = true;
+  // 离线页置换六算法实验室最近一次计算结果缓存，方便在算法行间快速切换轨迹
+  private lastPrResults: PageReplacementResult[] = [];
 
   constructor(readonly root: HTMLElement) {
     // 注入模板并设定默认对比组合：左 G1_FF（首次适应全局混放）对右 G4_OURS（寿命感知），场景 S2
@@ -256,9 +354,10 @@ export class CompareView {
     mustEl<HTMLSelectElement>('view3-left-policy').value = 'G1_FF';
     mustEl<HTMLSelectElement>('view3-right-policy').value = 'G4_OURS';
     mustEl<HTMLSelectElement>('view3-scenario').value = 'S2';
-    // 依次构建指标表骨架、绑定工具栏交互事件，并立即装载默认对比双实例（initial=true 标记首次装载）
+    // 依次构建指标表骨架、绑定工具栏交互事件、首次计算离线页置换卡片，并立即装载默认对比双实例
     this.buildTableSkeleton();
     this.bindEvents();
+    this.runPageReplacementLab();
     this.reloadCompare(true);
   }
 
@@ -349,24 +448,48 @@ export class CompareView {
       if (event.key === 'Escape' && !v3Modal.hidden) v3Modal.hidden = true;
     });
 
-    // 曲线图 vs 对比明细表标签页切换
+    // 曲线图 vs 对比明细表 vs 离线页置换六算法实验 标签页切换
     const tabCharts = mustEl('tab-v3-charts');
     const tabTable = mustEl('tab-v3-table');
+    const tabReplacement = mustEl('tab-v3-replacement');
     const paneCharts = mustEl('v3-pane-charts');
     const paneTable = mustEl('v3-pane-table');
+    const paneReplacement = mustEl('v3-pane-replacement');
+    const activateSubtab = (which: 'charts' | 'table' | 'replacement'): void => {
+      tabCharts.classList.toggle('active', which === 'charts');
+      tabTable.classList.toggle('active', which === 'table');
+      tabReplacement.classList.toggle('active', which === 'replacement');
+      paneCharts.hidden = which !== 'charts';
+      paneTable.hidden = which !== 'table';
+      paneReplacement.hidden = which !== 'replacement';
+    };
     tabCharts.addEventListener('click', () => {
-      tabCharts.classList.add('active');
-      tabTable.classList.remove('active');
-      paneCharts.hidden = false;
-      paneTable.hidden = true;
+      activateSubtab('charts');
       for (const inst of this.charts) inst.resize();
       this.drawCharts();
     });
     tabTable.addEventListener('click', () => {
-      tabTable.classList.add('active');
-      tabCharts.classList.remove('active');
-      paneTable.hidden = false;
-      paneCharts.hidden = true;
+      activateSubtab('table');
+    });
+    tabReplacement.addEventListener('click', () => {
+      activateSubtab('replacement');
+    });
+
+    // 离线页置换实验控件绑定：预设切换、运行按钮、切换轨迹算法
+    const prPreset = mustEl<HTMLSelectElement>('pr-preset-select');
+    prPreset.addEventListener('change', () => {
+      const opt = prPreset.selectedOptions[0];
+      if (!opt) return;
+      mustEl<HTMLInputElement>('pr-seq-input').value = opt.value;
+      const framesAttr = opt.dataset.frames;
+      if (framesAttr) mustEl<HTMLInputElement>('pr-frames-input').value = framesAttr;
+      this.runPageReplacementLab();
+    });
+    mustEl<HTMLButtonElement>('btn-pr-run').addEventListener('click', () => {
+      this.runPageReplacementLab();
+    });
+    mustEl<HTMLSelectElement>('pr-trace-policy').addEventListener('change', () => {
+      this.renderPageReplacementTrace();
     });
   }
 
@@ -447,18 +570,17 @@ export class CompareView {
     this.recordSample(forceSample);
   }
 
-  // 记录一条时间序列采样：非强制模式距上次采样不足 SAMPLE_STEP(25) tick 时跳过，避免样本过密
+  // 记录一条时间序列采样：非强制模式距上次采样不足 SAMPLE_STEP(25) tick 时跳过；严格从 MetricsSnapshot 读取指标不直触 memory 内部对象
   private recordSample(force: boolean): void {
     const tick = this.leftKernel.tick;
     if (!force && tick - this.lastSampleTick < SAMPLE_STEP) return;
-    // 同时读取左右指标快照与底层内存账本中的实时 FreePool 剩余片数
     const lm = this.leftKernel.getMetricsSnapshot();
     const rm = this.rightKernel.getMetricsSnapshot();
     // 把当前 tick 与左右两侧的 FreePool、半满率、准入率、OOM、完成批次、Slab 归还打包压入样本数组
     this.samples.push({
       tick,
-      leftFree: this.leftKernel.memory.getFreePoolFrames(),
-      rightFree: this.rightKernel.memory.getFreePoolFrames(),
+      leftFree: lm.freePoolFrames,
+      rightFree: rm.freePoolFrames,
       leftRetained: lm.retainedPagePermille,
       rightRetained: rm.retainedPagePermille,
       leftAdmission: lm.admissionRatePermille,
@@ -526,12 +648,12 @@ export class CompareView {
     setText(mustEl('v3-th-right'), `右侧 ${rightPreset.shortLabel} (${rightPreset.groupId})`);
   }
 
-  // 刷新四张图图例条目末尾的实时数值（保留原有 base 文字前缀，只更新冒号后的瞬时值）
+  // 刷新四张图图例条目末尾的实时数值（统一经由公开指标快照读取，避免绕过门面直触 memory）
   private refreshLegendsCurrentValues(): void {
     const mL = this.leftKernel.getMetricsSnapshot();
     const mR = this.rightKernel.getMetricsSnapshot();
-    const fL = this.leftKernel.memory.getFreePoolFrames();
-    const fR = this.rightKernel.memory.getFreePoolFrames();
+    const fL = mL.freePoolFrames;
+    const fR = mR.freePoolFrames;
     // 内部小工具：按图例 key 找到缓存节点，把 base 前缀与新后缀拼在一起写入文本
     const setL = (key: string, suffix: string): void => {
       const item = this.legendNodes.get(key);
@@ -561,14 +683,25 @@ export class CompareView {
     const rp = getPolicyPreset(rightSnap.config.policyGroup);
     const freeL = leftSnap.memory.freePoolFrames;
     const freeR = rightSnap.memory.freePoolFrames;
+    const privFreeL = leftSnap.zoneSummaries.reduce((acc, z) => acc + (z.privateFreeCount ?? 0), 0);
+    const privFreeR = rightSnap.zoneSummaries.reduce((acc, z) => acc + (z.privateFreeCount ?? 0), 0);
 
-    // 更新左右卡片主标题为“左侧/右侧 + 策略短标签 + 策略完整名称”
+    // 更新左右卡片主标题与副文本：G3 固定配额模式补充各区私有空闲总片数，避免误把 FreePool=0 读作全程耗尽
     setText(mustEl('v3-left-title'), `左侧：${lp.shortLabel} · ${lp.label}`);
     setText(mustEl('v3-right-title'), `右侧：${rp.shortLabel} · ${rp.label}`);
-    setText(mustEl('v3-left-sub'), `策略组 ${leftSnap.config.policyGroup} · 模式 ${leftSnap.memory.layoutMode}\ntick = ${leftSnap.tick} · FreePool = ${freeL} / ${leftSnap.memory.zoneIndex.length} 片 · 占用 = ${leftSnap.memory.zoneIndex.length - freeL} 片`);
-    // 左右副文本含显式换行符，设置 pre-line 使其按两行排版显示策略模式、tick 与 FreePool 剩余/占用情况
+    setText(
+      mustEl('v3-left-sub'),
+      leftSnap.memory.layoutMode === 'G3_QUOTA'
+        ? `策略组 ${leftSnap.config.policyGroup} · 模式 ${leftSnap.memory.layoutMode}\ntick = ${leftSnap.tick} · 各区私有空闲合计 = ${privFreeL} 片（公共池 FreePool=0 属配额模式预期）`
+        : `策略组 ${leftSnap.config.policyGroup} · 模式 ${leftSnap.memory.layoutMode}\ntick = ${leftSnap.tick} · FreePool = ${freeL} / ${leftSnap.memory.zoneIndex.length} 片 · 占用 = ${leftSnap.memory.zoneIndex.length - freeL} 片`,
+    );
     mustEl('v3-left-sub').style.whiteSpace = 'pre-line';
-    setText(mustEl('v3-right-sub'), `策略组 ${rightSnap.config.policyGroup} · 模式 ${rightSnap.memory.layoutMode}\ntick = ${rightSnap.tick} · FreePool = ${freeR} / ${rightSnap.memory.zoneIndex.length} 片 · 占用 = ${rightSnap.memory.zoneIndex.length - freeR} 片`);
+    setText(
+      mustEl('v3-right-sub'),
+      rightSnap.memory.layoutMode === 'G3_QUOTA'
+        ? `策略组 ${rightSnap.config.policyGroup} · 模式 ${rightSnap.memory.layoutMode}\ntick = ${rightSnap.tick} · 各区私有空闲合计 = ${privFreeR} 片（公共池 FreePool=0 属配额模式预期）`
+        : `策略组 ${rightSnap.config.policyGroup} · 模式 ${rightSnap.memory.layoutMode}\ntick = ${rightSnap.tick} · FreePool = ${freeR} / ${rightSnap.memory.zoneIndex.length} 片 · 占用 = ${rightSnap.memory.zoneIndex.length - freeR} 片`,
+    );
     mustEl('v3-right-sub').style.whiteSpace = 'pre-line';
     // 把当前左右策略组编号写到卡片 dataset 中，方便自动化测试确认两侧加载的策略无误
     mustEl('v3-left-card').dataset.policy = leftSnap.config.policyGroup;
@@ -611,12 +744,14 @@ export class CompareView {
     if (drawChartsToo) this.drawCharts();
   }
 
-  // 刷新对比表所有单元格：计算左值 lv、右值 rv、差值 d=rv-lv 与相对变化率（lv=0 时显示破折号避免除零）
+  // 刷新对比表所有单元格：对 G3 固定配额模式的公共池耗尽列做明确消歧提示，同时保持 raw 数值写入 dataset
   private updateTableCells(): void {
     const mL = this.leftKernel.getMetricsSnapshot();
     const mR = this.rightKernel.getMetricsSnapshot();
-    const fL = this.leftKernel.memory.getFreePoolFrames();
-    const fR = this.rightKernel.memory.getFreePoolFrames();
+    const fL = mL.freePoolFrames;
+    const fR = mR.freePoolFrames;
+    const leftIsG3 = getPolicyPreset(this.leftKernel.getConfig().policyGroup).poolMode === 'G3_QUOTA';
+    const rightIsG3 = getPolicyPreset(this.rightKernel.getConfig().policyGroup).poolMode === 'G3_QUOTA';
     for (const def of METRIC_ROWS) {
       const nodes = this.tableRowNodes.get(def.key);
       if (!nodes) continue;
@@ -624,20 +759,27 @@ export class CompareView {
       const lv = def.value(mL, fL);
       const rv = def.value(mR, fR);
       const d = rv - lv;
-      setText(nodes.left, def.format(lv));
-      setText(nodes.right, def.format(rv));
-      // 差值列优先使用该指标自定义的 formatDiff（如千分比转百分点），未定义时退回带符号整数格式
-      setText(nodes.diff, def.formatDiff ? def.formatDiff(d) : signedInt(d));
-      // 相对变化以左值为基准取绝对值分母；正变化带 + 号并保留 1 位小数，随后把左右原始数值写入行 dataset
-      const rel = lv === 0 ? null : (d / Math.abs(lv)) * 100;
-      setText(nodes.rel, rel === null ? '—' : `${rel > 0 ? '+' : ''}${rel.toFixed(1)}%`);
+      if (def.key === 'poolEmptyTimePermille' && (leftIsG3 || rightIsG3)) {
+        setText(nodes.left, leftIsG3 ? '—（G3 无私有公共池）' : def.format(lv));
+        setText(nodes.right, rightIsG3 ? '—（G3 无私有公共池）' : def.format(rv));
+        setText(nodes.diff, '—');
+        setText(nodes.rel, '—');
+      } else {
+        setText(nodes.left, leftIsG3 && def.key === 'freePoolFrames' ? `${def.format(lv)}（空闲在各区私有池）` : def.format(lv));
+        setText(nodes.right, rightIsG3 && def.key === 'freePoolFrames' ? `${def.format(rv)}（空闲在各区私有池）` : def.format(rv));
+        // 差值列优先使用该指标自定义的 formatDiff（如千分比转百分点），未定义时退回带符号整数格式
+        setText(nodes.diff, def.formatDiff ? def.formatDiff(d) : signedInt(d));
+        // 相对变化以左值为基准取绝对值分母；正变化带 + 号并保留 1 位小数，随后把左右原始数值写入行 dataset
+        const rel = lv === 0 ? null : (d / Math.abs(lv)) * 100;
+        setText(nodes.rel, rel === null ? '—' : `${rel > 0 ? '+' : ''}${rel.toFixed(1)}%`);
+      }
       const row = mustEl(`v3-row-${def.key}`);
       row.dataset.leftRaw = String(lv);
       row.dataset.rightRaw = String(rv);
     }
   }
 
-  // 惰性初始化四个 ECharts 实例并监听容器尺寸变化（隐藏 Tab 再切回时容器从 0 变回全宽会自动 resize）
+  // 惰性初始化四个 ECharts 实例并用 requestAnimationFrame 包裹 resize，彻底消掉 ResizeObserver 环回控制台报错
   private ensureECharts(): void {
     if (this.charts.length === 4) return;
     for (let i = 1; i <= 4; i += 1) {
@@ -645,12 +787,98 @@ export class CompareView {
     }
     if (typeof ResizeObserver !== 'undefined' && !this.chartsResizeObserver) {
       this.chartsResizeObserver = new ResizeObserver(() => {
-        for (const inst of this.charts) {
-          const dom = inst.getDom();
-          if (dom.clientWidth > 0 && dom.clientHeight > 0) inst.resize();
-        }
+        window.cancelAnimationFrame(this.resizeRafId);
+        this.resizeRafId = window.requestAnimationFrame(() => {
+          for (const inst of this.charts) {
+            const dom = inst.getDom();
+            if (dom.clientWidth > 0 && dom.clientHeight > 0) inst.resize();
+          }
+        });
       });
       for (const inst of this.charts) this.chartsResizeObserver.observe(inst.getDom());
+    }
+  }
+
+  // 运行纯离线经典页置换六算法对比实验并渲染摘要对比表及逐步轨迹
+  private runPageReplacementLab(): void {
+    const rawSeq = mustEl<HTMLInputElement>('pr-seq-input').value;
+    const tokens = rawSeq.split(/[\s,，;；]+/).map((s) => s.trim()).filter((s) => s.length > 0);
+    const refs: number[] = [];
+    for (const tok of tokens) {
+      const n = Number(tok);
+      if (!Number.isSafeInteger(n) || n < 0) {
+        showGlobalToast(`页号序列包含非法项 "${tok}"，请输入非负整数并用逗号或空格分隔`, 'warning');
+        return;
+      }
+      refs.push(n);
+    }
+    const rawFrames = Number.parseInt(mustEl<HTMLInputElement>('pr-frames-input').value, 10);
+    const frameCount = Number.isInteger(rawFrames) && rawFrames >= 1 ? Math.min(16, rawFrames) : 3;
+    mustEl<HTMLInputElement>('pr-frames-input').value = String(frameCount);
+
+    const results = PAGE_REPLACEMENT_POLICIES.map((pol) => simulatePageReplacement(refs, frameCount, pol));
+    this.lastPrResults = results;
+    setText(mustEl('pr-summary-meta'), `引用长度 ${refs.length} · 物理框数 ${frameCount}`);
+
+    const tbody = mustEl('pr-summary-body');
+    tbody.replaceChildren();
+    const minFaults = results.reduce((acc, r) => Math.min(acc, r.faults), Number.POSITIVE_INFINITY);
+    const selectedTracePolicy = mustEl<HTMLSelectElement>('pr-trace-policy').value as PageReplacementPolicy;
+
+    for (const res of results) {
+      const tr = el('tr');
+      if (res.policy === selectedTracePolicy) tr.classList.add('row-current');
+      tr.style.cursor = 'pointer';
+      tr.title = '点击查看该算法的逐步装入与淘汰轨迹';
+      tr.addEventListener('click', () => {
+        mustEl<HTMLSelectElement>('pr-trace-policy').value = res.policy;
+        this.renderPageReplacementTrace();
+        for (const row of Array.from(tbody.children)) {
+          row.classList.toggle('row-current', row === tr);
+        }
+      });
+
+      const isOpt = isOfflinePageReplacementPolicy(res.policy);
+      const hitRatePermille = res.references === 0 ? 0 : 1000 - res.faultRatePermille;
+      const algoTd = el('td', 'mono', res.policy);
+      const attrTd = el('td');
+      attrTd.appendChild(el('span', isOpt ? 'tag-badge' : 'model-badge', isOpt ? '离线理论参考' : '在线算法'));
+      const hitsTd = el('td', 'mono', String(res.hits));
+      const faultsTd = el('td', 'mono', `${res.faults}${res.faults === minFaults && res.references > 0 ? ' ★' : ''}`);
+      const evictsTd = el('td', 'mono', String(res.evictions));
+      const faultRateTd = el('td', 'mono', `${(res.faultRatePermille / 10).toFixed(1)}%`);
+      const hitRateTd = el('td', 'mono', `${(hitRatePermille / 10).toFixed(1)}%`);
+      tr.append(algoTd, attrTd, hitsTd, faultsTd, evictsTd, faultRateTd, hitRateTd);
+      tbody.appendChild(tr);
+    }
+    this.renderPageReplacementTrace();
+  }
+
+  // 根据所选算法渲染逐步装入与淘汰轨迹明细
+  private renderPageReplacementTrace(): void {
+    const policy = mustEl<HTMLSelectElement>('pr-trace-policy').value as PageReplacementPolicy;
+    const found = this.lastPrResults.find((r) => r.policy === policy) ?? this.lastPrResults[0];
+    const tbody = mustEl('pr-trace-body');
+    tbody.replaceChildren();
+    if (!found) {
+      setText(mustEl('pr-trace-title'), '逐步装入与淘汰轨迹');
+      return;
+    }
+    const isOpt = isOfflinePageReplacementPolicy(found.policy);
+    setText(
+      mustEl('pr-trace-title'),
+      `${found.policy}${isOpt ? '（离线理论参考）' : ''} 逐步轨迹 · 命中 ${found.hits} / 缺页 ${found.faults}`,
+    );
+    for (const step of found.trace) {
+      const tr = el('tr');
+      tr.appendChild(el('td', 'mono', String(step.index)));
+      tr.appendChild(el('td', 'mono', String(step.page)));
+      const resTd = el('td');
+      resTd.appendChild(el('span', `state-pill ${step.hit ? 'state-RUNNING' : 'state-NEW'}`, step.hit ? '命中' : '缺页'));
+      tr.appendChild(resTd);
+      tr.appendChild(el('td', 'mono', step.victim === null ? '—' : `淘汰 ${step.victim}`));
+      tr.appendChild(el('td', 'mono', `[${step.frames.join(', ')}]`));
+      tbody.appendChild(tr);
     }
   }
 
@@ -660,7 +888,7 @@ export class CompareView {
     xMax: number,
     specs: ReadonlyArray<{ name: string; color: string; rightAxis?: boolean; dashed?: boolean; pick: (p: CompareSample) => number }>,
     opt: { leftMin?: number; leftMax?: number; rightMin?: number; rightMax?: number; fmt: (v: number) => string },
-  ): echarts.EChartsOption {
+  ): EChartsCoreOption {
     const colors = specs.map((sp) => sp.color);
     // 硬校验：同一图内不得出现两个相同颜色的序列（小写归一后比较十六进制色值）
     if (new Set(colors.map((c) => c.toLowerCase())).size !== colors.length) {
@@ -715,7 +943,7 @@ export class CompareView {
         borderColor: '#CBD5E1',
         textStyle: { color: '#0F172A', fontSize: 11 },
         axisPointer: { type: 'line', lineStyle: { color: '#94A3B8' } },
-        valueFormatter: (v) => opt.fmt(Number(v)),
+        valueFormatter: (v: unknown) => opt.fmt(Number(v)),
       },
       grid: { left: 52, right: hasRight ? 58 : 22, top: 38, bottom: 26 },
       xAxis: {
@@ -726,7 +954,7 @@ export class CompareView {
         axisLine: { lineStyle: { color: '#94A3B8' } },
         splitLine: { show: false },
       },
-      yAxis: yAxis as echarts.EChartsOption['yAxis'],
+      yAxis: yAxis as EChartsCoreOption['yAxis'],
       series: specs.map((sp) => ({
         name: sp.name,
         type: 'line' as const,
@@ -808,16 +1036,22 @@ export class CompareView {
     this.chartsNeedFullReset = false;
   }
 
-  // 构建导出 CSV 的客观指标摘要数据行：使用未格式化的原始数值，附带差值与保留两位小数的相对变化百分比
+  // 构建导出 CSV 的客观指标摘要数据行：严格从 MetricsSnapshot 取数，并对 G3 公共池空耗占比做口径标注
   private buildSummaryCsvRows(): Array<Array<string | number>> {
     const mL = this.leftKernel.getMetricsSnapshot();
     const mR = this.rightKernel.getMetricsSnapshot();
-    const fL = this.leftKernel.memory.getFreePoolFrames();
-    const fR = this.rightKernel.memory.getFreePoolFrames();
+    const fL = mL.freePoolFrames;
+    const fR = mR.freePoolFrames;
+    const leftIsG3 = getPolicyPreset(this.leftKernel.getConfig().policyGroup).poolMode === 'G3_QUOTA';
+    const rightIsG3 = getPolicyPreset(this.rightKernel.getConfig().policyGroup).poolMode === 'G3_QUOTA';
     const rows: Array<Array<string | number>> = [];
     for (const def of METRIC_ROWS) {
       const lv = def.value(mL, fL);
       const rv = def.value(mR, fR);
+      if (def.key === 'poolEmptyTimePermille' && (leftIsG3 || rightIsG3)) {
+        rows.push([def.label, leftIsG3 ? '—（G3 无私有公共池）' : lv, rightIsG3 ? '—（G3 无私有公共池）' : rv, '—', '—']);
+        continue;
+      }
       // 相对变化以左值绝对值为分母计算百分比并保留两位小数，左值为 0 时用破折号表示不可比
       const rel = lv === 0 ? '—' : `${(((rv - lv) / Math.abs(lv)) * 100).toFixed(2)}%`;
       rows.push([def.label, lv, rv, rv - lv, rel]);

@@ -176,6 +176,7 @@ export const VIEW1_HTML = `
     <div class="metric-chip">半满页比<strong id="m-retained">0.0%</strong></div>
     <div class="metric-chip">OOM<strong id="m-oom">0</strong></div>
     <span id="abnormal-lock-badge" data-testid="abnormal-lock-badge" class="alarm-badge" hidden>持锁异常退出: 0</span>
+    <div id="v1-cpu-lamps" class="cpu-lamps" aria-label="CPU 核状态指示灯"></div>
   </section>
 
   <!-- 弹窗 1：仿真核心参数设置 -->
@@ -363,8 +364,9 @@ export class WorkbenchView {
   // 弱引用集合记录已消费的最近事件对象，防止跨帧重复播放动效。
   private consumedEvents = new WeakSet<object>();
 
-  // 进程树缓存，以及寿命上下文下拉框签名缓存。
+  // 进程树缓存、底部极窄 CPU 核小灯节点缓存，以及寿命上下文下拉框签名缓存。
   private procGroups = new Map<number, ProcGroupRefs>();
+  private cpuLampNodes = new Map<number, HTMLSpanElement>();
   private selectedLifeSite = '__latest__';
   private lifeOptionSig = '';
   private decisionListSig = '';
@@ -440,11 +442,17 @@ export class WorkbenchView {
     }
     scenarioSelect.value = 'S1';
 
-    // 策略下拉框选项展示短标签+组号，悬浮 title 展示完整策略说明。
+    // 策略下拉框选项展示短标签+组号，并为教学基线与先知参考附加辨识后缀，悬浮 title 展示完整说明。
     const policySelect = mustEl<HTMLSelectElement>('cfg-policy');
     for (const id of UI_POLICY_GROUP_IDS) {
       const preset = getPolicyPreset(id);
-      const opt = el('option', '', `${preset.shortLabel} · ${preset.groupId}`);
+      let suffix = '';
+      if (preset.groupId === 'C1_NF' || preset.groupId === 'C2_WF' || preset.groupId === 'C3_QF') {
+        suffix = '（教学基线·不计入77局矩阵）';
+      } else if (preset.groupId === 'G5_ORACLE') {
+        suffix = '（离线先知参考）';
+      }
+      const opt = el('option', '', `${preset.shortLabel} · ${preset.groupId}${suffix}`);
       opt.value = preset.groupId;
       opt.title = `${preset.shortLabel} · ${preset.label} (${preset.groupId})`;
       policySelect.appendChild(opt);
@@ -1339,6 +1347,39 @@ export class WorkbenchView {
     const badge = mustEl('abnormal-lock-badge');
     badge.hidden = abnormal <= 0;
     setText(badge, `持锁异常退出: ${abnormal}`);
+    // 刷新底部单行极窄 CPU 核小灯（总高 <= 22px）：不占工作台空间，直观呈现各核运行 KSE 或空闲状态。
+    this.updateCpuLamps(snap);
+  }
+
+  // 增量复用单行极窄 CPU 指示灯，展示每个核当前运行实体号或空闲（悬停可见 PID/模型/世界通道）。
+  private updateCpuLamps(snap: ReturnType<Kernel['snapshot']>): void {
+    const host = mustEl('v1-cpu-lamps');
+    const kseMap = new Map<number, (typeof snap.kses)[number]>();
+    for (const k of snap.kses) kseMap.set(k.kseId, k);
+    const activeIds = new Set<number>();
+    for (const slot of snap.cpuSlots) {
+      activeIds.add(slot.cpuId);
+      let lamp = this.cpuLampNodes.get(slot.cpuId);
+      if (!lamp) {
+        lamp = el('span', 'cpu-lamp');
+        host.appendChild(lamp);
+        this.cpuLampNodes.set(slot.cpuId, lamp);
+      }
+      const kse = slot.kseId !== null ? kseMap.get(slot.kseId) : undefined;
+      const busy = Boolean(kse && kse.state === 'RUNNING');
+      const nextCls = busy ? 'cpu-lamp is-busy' : 'cpu-lamp';
+      if (lamp.className !== nextCls) lamp.className = nextCls;
+      setText(lamp, busy && kse ? `核${slot.cpuId}:#${kse.kseId}` : `核${slot.cpuId}:闲`);
+      lamp.title = busy && kse
+        ? `CPU ${slot.cpuId}: KSE#${kse.kseId} (PID ${kse.pid} · ${kse.model})`
+        : `CPU ${slot.cpuId}: 空闲`;
+    }
+    for (const [id, node] of this.cpuLampNodes) {
+      if (!activeIds.has(id)) {
+        node.remove();
+        this.cpuLampNodes.delete(id);
+      }
+    }
   }
 
   // 更新矩阵图例中的寿命区色块项；按分区 id+颜色签名去重，仅在分区结构变化时重建。
