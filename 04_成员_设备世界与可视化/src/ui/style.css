@@ -309,6 +309,8 @@ h1, h2, h3, p { margin: 0; }
 .cpu-slots {
   display: grid;
   grid-template-columns: repeat(8, minmax(100px, 1fr));
+  /* 固定每一行网格高度，杜绝欠账文字有无引起整排面板上下跳动 */
+  grid-auto-rows: 52px;
   gap: 5px;
 }
 
@@ -317,7 +319,9 @@ h1, h2, h3, p { margin: 0; }
   background: #101829;
   border-radius: 5px;
   padding: 3px 6px;
-  min-height: 41px;
+  /* 卡片高度锁死为 52px，不随内容行数在 41~52px 之间伸缩 */
+  height: 52px;
+  min-height: 52px;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -343,7 +347,17 @@ h1, h2, h3, p { margin: 0; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.cpu-debt-text { color: #7DD3FC; font-size: 10.5px; }
+/* 第三行欠账文字即使为空字符串也固定保留 14px 行高，避免有/无欠账时高度来回跳 14px */
+.cpu-debt-text { color: #7DD3FC; font-size: 10.5px; height: 14px; line-height: 14px; flex-shrink: 0; white-space: nowrap; overflow: hidden; }
+
+/* 时钟数字预留固定宽度并使用等宽数字，防止位数增加时把右侧提示或按钮左右顶动 */
+#v1-tick {
+  display: inline-block;
+  min-width: 7ch;
+  text-align: right;
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-variant-numeric: tabular-nums;
+}
 
 .metrics-strip {
   flex: 0 0 auto;
@@ -363,8 +377,12 @@ h1, h2, h3, p { margin: 0; }
   color: #F1F5F9;
   font-size: 13px;
   margin-left: 4px;
+  display: inline-block;
+  /* 数值框预留稳定最小宽度，避免字符串变长触发整条指标栏换行抖动 */
+  min-width: 7ch;
   font-variant-numeric: tabular-nums;
 }
+#m-freepool { min-width: 20ch; }
 
 .alarm-badge {
   margin-left: auto;
@@ -435,7 +453,8 @@ h1, h2, h3, p { margin: 0; }
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: width 0.18s linear;
+  /* 数据每约 95ms 刷新一次，原 180ms 过渡永远追不完并反复重启形成抽动，改为即时到位 */
+  transition: none;
 }
 
 .share-seg.is-zero {
@@ -873,7 +892,8 @@ h1, h2, h3, p { margin: 0; }
   border-radius: 4px;
   overflow: hidden;
 }
-.bar-fill { height: 100%; width: 0%; transition: width 0.15s linear; }
+/* 与快照刷新频率同步即时更新宽度，去掉半途反复重启动画带来的橡皮筋抖动 */
+.bar-fill { height: 100%; width: 0%; transition: none; }
 .fill-fast { background: var(--fast); }
 .fill-normal { background: var(--normal); }
 .fill-slow { background: var(--slow); }
