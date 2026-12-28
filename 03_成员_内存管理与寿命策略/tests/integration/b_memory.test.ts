@@ -3,7 +3,7 @@
  * 仅依赖 MemoryManager 公开接口与注入回调，不导入策略层实现与内核总装。
  */
 import { describe, expect, test } from 'vitest';
-import { MemoryManager } from '../../src/core/memory';
+import { MemoryManager, isBusinessUserBlock } from '../../src/core/memory';
 import { executeTwoPhaseCompaction } from '../../src/core/memory/defrag';
 import type {
   AllocDecision, BlockRecord, KernelAllocRequest, LifeClass, MemoryDeps,
@@ -981,6 +981,61 @@ describe('B 组：零预留池、标准 MMU、合并腾空、DMA 延迟、G3 配
     // G3 全量退出清场：各 privateFree 恢复原配额且公共 FreePool=0
     fullTeardownCheck(true);
     void shared; void ustack; void kstack; void kbuf;
+  });
+
+  test('test_kernel_anchor_tag_and_stack_release_guard', () => {
+    /*
+     * 方案 §12.1 点名的锚点与栈保护契约。这里保留文档原名，方便验收时直接按
+     * 测试名检索；覆盖 MemoryManager 负责的 ①锚点标签、②创建者退出不误杀缓存、
+     * ③用户通道拒绝释放/入队栈块三部分。fd/inode 索引的 A 侧关闭语义仍由设备层测试负责。
+     */
+    const mem = new MemoryManager(32, makeDeps(), { groupId: 'G4_OURS', kConfig: 3 });
+    const cache = mem.sysAlloc(makeReq(9, 4096, {
+      kseId: 3, channel: 'KERNEL_BUFFER', isKernelOwned: true, tick: 1,
+    }));
+    expect(cache.ok).toBe(true);
+    const cacheBlock = mem.getBlock(cache.blockId)!;
+    // 内核页缓存/Socket 缓冲固定挂 KERNEL:ANCHOR，且绝不能被判作业务用户块进寿命滑窗。
+    expect(cacheBlock.handleHolders).toEqual(new Set(['KERNEL:ANCHOR']));
+    expect(cacheBlock.refCount).toBe(1);
+    expect(mem.getHolderBlockCount('KERNEL:ANCHOR')).toBe(1);
+    expect(mem.getHolderBlockCount('9:3')).toBe(0);
+    expect(isBusinessUserBlock(cacheBlock)).toBe(false);
+
+    // 发起申请的普通 KSE 退出只清扫其业务桶，不得把全局锚点缓存一并释放。
+    expect(mem.releaseExitResourcesForHolder('9:3', 2)).toBe(0);
+    expect(mem.getBlock(cache.blockId)!.freed).toBe(false);
+    expect(mem.getHolderBlockCount('KERNEL:ANCHOR')).toBe(1);
+    // A 侧关闭锚点并先摘除自身索引后，才可经公开内部释放入口回收该内核块。
+    expect(mem.kernelFreeInternal(cache.blockId, 3, 'ANCHOR_CLOSE')).toBe(true);
+    expect(mem.getBlock(cache.blockId)!.freed).toBe(true);
+    expect(mem.getHolderBlockCount('KERNEL:ANCHOR')).toBe(0);
+
+    const kernelStack = mem.sysAlloc(makeReq(2, 16384, {
+      kseId: 4, channel: 'KERNEL_STACK', isKernelOwned: true, isKernelStack: true, tick: 4,
+    }));
+    const userStack = mem.sysAlloc(makeReq(2, 8192, {
+      kseId: 5, channel: 'USER_STACK', tick: 5,
+    }));
+    expect(kernelStack.ok && userStack.ok).toBe(true);
+    const ks = mem.getBlock(kernelStack.blockId)!;
+    const us = mem.getBlock(userStack.blockId)!;
+    expect(ks.isKernelOwned).toBe(true);
+    expect(ks.isKernelStack).toBe(true);
+    expect(us.isKernelOwned).toBe(false);
+    expect(isBusinessUserBlock(ks)).toBe(false);
+    expect(isBusinessUserBlock(us)).toBe(false);
+
+    // 用户 sys_free 与 PUSH_Q 两条普通通道都必须拒绝栈块；拒绝只计 invalidFreeCount，不改变块状态。
+    const invalidBefore = mem.getMetricsSnapshot().invalidFreeCount;
+    expect(mem.sysFree(2, 4, null, ks.blockId, 6)).toBe(false);
+    expect(mem.sysFree(2, 5, null, us.blockId, 7)).toBe(false);
+    expect(mem.pushQueue('stack-forbidden', '2:5', us.blockId, 8)).toEqual({ ok: false, reason: 'INVALID' });
+    expect(mem.getMetricsSnapshot().invalidFreeCount).toBe(invalidBefore + 3);
+    expect(mem.getBlock(ks.blockId)!.freed).toBe(false);
+    expect(mem.getBlock(us.blockId)!.freed).toBe(false);
+    expect(mem.getHolderBlockCount('QUEUE:stack-forbidden')).toBe(0);
+    expect(mem.verifyInvariants('deep')).toEqual([]);
   });
 
   test('test_pagecache_eviction_no_stale_blockid', () => {
