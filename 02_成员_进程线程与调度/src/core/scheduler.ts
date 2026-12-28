@@ -43,11 +43,13 @@ export class Scheduler {
   }
 
   setCpuCount(count: number): void {
-    // 缩容时清空被裁核槽位的当前与历史占用记录（仍在跑的 KSE 会在下次调度入口被重新安置）；扩容补空槽。
+    // 缩容时清空被裁核槽位的当前与历史占用记录，并清掉被裁核上的 yield 免切换标记；
+    // 原被裁核上仍在跑的 KSE（其 kse.cpuId >= next 或槽位已失配）由 scheduleDetailed 入口的失配回收段统一摘核回 READY 重排，避免孤儿 RUNNING。
     const next = Math.max(1, Math.floor(count));
     for (let i = next; i < this.cpuCurrent.length; i += 1) {
       this.cpuCurrent[i] = null;
       this.lastKseOnCpu[i] = null;
+      this.yieldNoSwitchCpu.delete(i);
     }
     while (this.cpuCurrent.length < next) {
       this.cpuCurrent.push(null);
@@ -176,29 +178,56 @@ export class Scheduler {
         }
       }
     }
+    // 失配回收：凡状态仍为 RUNNING 却不在有效核槽位上的 KSE（典型于 setCpuCount 缩容后被裁核上的原占用者，
+    // 或外部直接改 RUNNING 未落座者），统一摘核转 READY 回就绪队列，杜绝卡在不存在核上永久不再调度的孤儿 RUNNING。
+    for (const kse of kses) {
+      if (kse.worldDriven || kse.state !== 'RUNNING') continue;
+      const hasValidSlot = kse.cpuId >= 0 && kse.cpuId < this.cpuCount
+        && (this.cpuCurrent[kse.cpuId] ?? null) === kse.kseId;
+      if (!hasValidSlot) this.requeueTail(kse);
+    }
     // 兜底收编：把所有外部直接置为 READY 但未登记入队的非世界直驱 KSE 补入就绪队列，保证不漏调。
     for (const kse of kses) {
       if (kse.state === 'READY' && !kse.worldDriven) this.enqueue(kse);
     }
 
-    // PRIORITY 抢占：存在更高优先级（数值更小）READY KSE 时抢占低优先级运行槽位。
+    // PRIORITY 抢占：按“就绪高优候选数”限量抢占，避免 1 个高优任务把全部低优核都洗牌。
     if (this.algorithm === 'PRIORITY') {
-      // PRIORITY 抢占规则（方案 §3.2.2）：优先级数值越小越优先；就绪最高优先级严格小于某核当前运行者时抢占该核。
-      const bestReady = this.bestReadyPriority(byId);
-      if (bestReady !== null) {
-        for (let c = 0; c < this.cpuCount; c += 1) {
-          const curId = this.cpuCurrent[c] ?? null;
-          if (curId === null) continue;
-          const cur = byId.get(curId);
-          if (cur && cur.state === 'RUNNING' && bestReady < cur.priority) {
-            // 抢占直接释放槽位并让被抢占者回就绪队列，下一次选人按真实切换记账
-            // 抢占前先记下 lastKseOnCpu 再回队尾，使随后切入高优先级者被正确判定为真实切换；被抢占者保留原优先级次序回同优先级桶尾。
-            this.lastKseOnCpu[c] = cur.kseId;
-            this.requeueTail(cur);
-            // 抢占必须计切换：清掉该核可能残留的 yield 免计标记，防止高优先级抢占被错误豁免债务。
-            this.yieldNoSwitchCpu.delete(c);
-          }
+      // 优先级数值越小越优先；只有空槽不足以安置就绪高优任务时，才按“最低优先级（数值最大）运行槽优先被让位”的顺序做一对一配对抢占。
+      let freeSlots = 0;
+      for (let c = 0; c < this.cpuCount; c += 1) {
+        if ((this.cpuCurrent[c] ?? null) === null) freeSlots += 1;
+      }
+      const readyOrdered = this.orderedReadyList(byId);
+      const victims: Array<{ cpu: number; priority: number }> = [];
+      for (let c = 0; c < this.cpuCount; c += 1) {
+        const curId = this.cpuCurrent[c] ?? null;
+        if (curId === null) continue;
+        const cur = byId.get(curId);
+        if (cur && cur.state === 'RUNNING' && !cur.worldDriven) victims.push({ cpu: c, priority: cur.priority });
+      }
+      // 牺牲者按优先级从低到高（数值从大到小）、同优先级按核号升序排序；候选按优先级从高到低（同优先级 FIFO）排序。
+      victims.sort((a, b) => (b.priority - a.priority) || (a.cpu - b.cpu));
+      let victimIdx = 0;
+      preemptLoop: for (const candidate of readyOrdered) {
+        if (freeSlots > 0) {
+          freeSlots -= 1;
+          continue;
         }
+        const victim = victims[victimIdx];
+        // 候选与牺牲者均按单调方向排序：一旦出现候选无法压过当前最低优牺牲者，后续候选与后续牺牲者更不可能配对成功，直接结束本轮抢占。
+        if (!victim || candidate.priority >= victim.priority) break preemptLoop;
+        const curId = this.cpuCurrent[victim.cpu] ?? null;
+        const curKse = curId !== null ? byId.get(curId) : undefined;
+        if (curKse) {
+          this.lastKseOnCpu[victim.cpu] = curKse.kseId;
+          this.requeueTail(curKse);
+        } else {
+          this.cpuCurrent[victim.cpu] = null;
+        }
+        // 抢占必须计切换：清掉该核可能残留的 yield 免计标记，防止高优先级抢占被错误豁免债务。
+        this.yieldNoSwitchCpu.delete(victim.cpu);
+        victimIdx += 1;
       }
     }
 
@@ -275,17 +304,18 @@ export class Scheduler {
     }
   }
 
-  // 只统计桶内确实存在“READY 且非世界直驱”成员的优先级数值，避免残留空桶触发对低优先级运行者的虚假抢占。
-  private bestReadyPriority(byId: Map<number, KSE>): number | null {
-    let best: number | null = null;
-    for (const [prio, list] of this.prioQueues.entries()) {
-      if (!list.some((id) => {
+  // 按 popNext 的实际出队顺序（优先级数值升序、桶内 FIFO）列出当前真实有效的 READY KSE，供多核限量抢占配对使用。
+  private orderedReadyList(byId: Map<number, KSE>): KSE[] {
+    const out: KSE[] = [];
+    const prios = [...this.prioQueues.keys()].sort((a, b) => a - b);
+    for (const prio of prios) {
+      const list = this.prioQueues.get(prio) ?? [];
+      for (const id of list) {
         const k = byId.get(id);
-        return k !== undefined && k.state === 'READY' && !k.worldDriven;
-      })) continue;
-      if (best === null || prio < best) best = prio;
+        if (k !== undefined && k.state === 'READY' && !k.worldDriven) out.push(k);
+      }
     }
-    return best;
+    return out;
   }
 
   // 两轮尝试：首轮弹不到人时把尚未登记的 READY KSE 兜底补入队列再弹一次；仍无则确定系统当前无可调度就绪任务。

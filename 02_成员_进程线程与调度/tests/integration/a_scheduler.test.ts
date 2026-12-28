@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { Kernel } from '../../src/core/kernel';
+import { Scheduler } from '../../src/core/scheduler';
 import { SyncIpc } from '../../src/core/sync_ipc';
-import type { KSE, MicroInstr, UCB } from '../../src/core/types';
+import { getWorkloadTemplate } from '../../src/world/templates';
+import type { KSE, MicroInstr, UCB, WorkloadKind } from '../../src/core/types';
 
 function makeWorkerScript(): MicroInstr[] {
   return [{ op: 'LOOP', times: 4000, body: [{ op: 'TOUCH', varName: 'z' }] }];
@@ -830,6 +832,264 @@ describe('A 组差异化边界补充测试（v2.5.5）', () => {
     expect(waiter.blockUntilTick).toBe(-1);
     expect(waiter.execContext.pc).toBe(pcBlocked);
     expect(kernel.verify()).toEqual([]);
+  });
+
+  // 构造独立 Scheduler 级测试用 KSE（不经过内核创建债，直接观察调度选择、切核数与状态迁移）。
+  function makeBareKse(kseId: number, priority: number): KSE {
+    return {
+      kseId,
+      pid: 1,
+      model: 'KLT',
+      state: 'READY',
+      priority,
+      cpuId: -1,
+      remainingQuantumTicks: 0,
+      kernelDebtTicks: 0,
+      blockReason: null,
+      blockUntilTick: -1,
+      blockedOnBehalfOfUtid: null,
+      waitingMutexId: null,
+      heldMutexIds: new Set(),
+      kernelStackBlockId: 1,
+      userStackBlockId: 2,
+      execContext: {
+        pc: 0,
+        currentFunc: 'main',
+        localVars: new Map(),
+        callFrames: [],
+        pendingOp: null,
+        nextOpSeq: 0,
+        logicalTaskOrdinal: kseId,
+        siteCallCounts: new Map(),
+        currentAllocRefTick: 0,
+        lastSyscallResult: 0,
+        rngState: kseId,
+      },
+      ultDispatcherPid: null,
+      worldDriven: false,
+    };
+  }
+
+  it('多核 PRIORITY 限量精准抢占：单高优只切一核，多候选优先让最低优先级槽位且有空槽不超抢', () => {
+    // 场景 1：4 核都在跑优先级 5，仅到来 1 个优先级 1 就绪任务 -> 只能切 1 次，其余 3 个运行核保持不动。
+    const s1 = new Scheduler(4, 20, 'PRIORITY');
+    const run1 = [1, 2, 3, 4].map((id) => makeBareKse(id, 5));
+    for (const k of run1) s1.enqueue(k);
+    s1.scheduleDetailed(run1);
+    const csBefore1 = s1.contextSwitchCount;
+    const hi1 = makeBareKse(5, 1);
+    const all1 = [...run1, hi1];
+    s1.enqueue(hi1);
+    const r1 = s1.scheduleDetailed(all1);
+    expect(r1.switchedIn.map((k) => k.kseId)).toEqual([5]);
+    expect(s1.contextSwitchCount - csBefore1).toBe(1);
+    expect(r1.selected.map((k) => k.priority).sort((a, b) => a - b)).toEqual([1, 5, 5, 5]);
+    expect(run1.filter((k) => k.state === 'RUNNING')).toHaveLength(3);
+    expect(run1.filter((k) => k.state === 'READY')).toHaveLength(1);
+
+    // 场景 2：4 核运行优先级分别为 [2, 7, 5, 9]（依次落在 cpu0~3），同时到来 2 个就绪任务（prio=1、prio=3）。
+    // 应恰好抢占最低优先级的 cpu3(prio9) 给 prio1、次低优先级的 cpu1(prio7) 给 prio3，共切 2 次。
+    const s2 = new Scheduler(4, 20, 'PRIORITY');
+    const run2 = [2, 7, 5, 9].map((prio, idx) => makeBareKse(101 + idx, prio));
+    for (const k of run2) s2.enqueue(k);
+    s2.scheduleDetailed(run2);
+    const csBefore2 = s2.contextSwitchCount;
+    const hiA = makeBareKse(105, 1);
+    const hiB = makeBareKse(106, 3);
+    s2.enqueue(hiA);
+    s2.enqueue(hiB);
+    const r2 = s2.scheduleDetailed([...run2, hiA, hiB]);
+    expect(s2.contextSwitchCount - csBefore2).toBe(2);
+    expect(r2.selected.map((k) => k.kseId).sort((a, b) => a - b)).toEqual([101, 103, 105, 106]);
+    expect(run2[1]!.state).toBe('READY'); // 原 prio=7 被 prio=3 替换
+    expect(run2[3]!.state).toBe('READY'); // 原 prio=9 被 prio=1 替换
+    // 稳定后不变量：所有 RUNNING 的优先级均不劣于任何剩余 READY 的优先级。
+    const maxRunningPrio = Math.max(...r2.selected.map((k) => k.priority));
+    const readyLeft = [...run2, hiA, hiB].filter((k) => k.state === 'READY');
+    expect(readyLeft.every((k) => k.priority >= maxRunningPrio)).toBe(true);
+
+    // 场景 3：存在空闲 CPU 槽位时，高优就绪任务直接填空槽，不发生任何真实切换。
+    const s3 = new Scheduler(4, 20, 'PRIORITY');
+    const run3 = [makeBareKse(201, 5), makeBareKse(202, 5)];
+    for (const k of run3) s3.enqueue(k);
+    s3.scheduleDetailed(run3);
+    const csBefore3 = s3.contextSwitchCount;
+    const extra = [makeBareKse(203, 1), makeBareKse(204, 1)];
+    for (const k of extra) s3.enqueue(k);
+    const r3 = s3.scheduleDetailed([...run3, ...extra]);
+    expect(r3.switchedIn).toEqual([]);
+    expect(s3.contextSwitchCount - csBefore3).toBe(0);
+    expect(r3.selected).toHaveLength(4);
+  });
+
+  it('setCpuCount 缩容回收被裁核上的孤儿 RUNNING，Kernel.configure 轻量缩容后所有线程仍在有效核上轮转', () => {
+    // 独立 Scheduler 级：缩容 4 -> 2 后持续调度，断言没有 RUNNING 落在 >=2 号核，且全部 6 个任务都轮转得到执行机会。
+    const s = new Scheduler(4, 2, 'RR');
+    const kses = [1, 2, 3, 4, 5, 6].map((id) => makeBareKse(id, 5));
+    for (const k of kses) s.enqueue(k);
+    s.schedule(kses);
+    s.setCpuCount(2);
+    const ranAfterShrink = new Set<number>();
+    for (let step = 0; step < 60; step += 1) {
+      // schedule 接口本身不扣预算（由内核主循环按实际执行扣减），此处模拟主循环扣减后经 tick 重排到期 KSE。
+      for (const k of kses) {
+        if (k.state === 'RUNNING') k.remainingQuantumTicks -= 1;
+      }
+      s.tick(kses);
+      const selected = s.schedule(kses);
+      expect(selected.length).toBeLessThanOrEqual(2);
+      for (const k of selected) ranAfterShrink.add(k.kseId);
+      for (const k of kses) {
+        if (k.state === 'RUNNING') {
+          expect(k.cpuId).toBeGreaterThanOrEqual(0);
+          expect(k.cpuId).toBeLessThan(2);
+        }
+      }
+    }
+    expect(ranAfterShrink.size).toBe(6);
+
+    // 真实内核轻量热更新路径：configure({ cpuCount: 2 }) 直接调用 scheduler.setCpuCount，不重建进程与内存。
+    const k = new Kernel({ cpuCount: 4, quantumTicks: 5, totalFrames: 512, backgroundDaemons: false, schedulerAlgorithm: 'RR' });
+    k.loadScript('prio_spin', [{ op: 'LOOP', times: 5000, body: [{ op: 'TOUCH', varName: 'x' }] }]);
+    k.createProcess('shrink_host', 951, 5, { pureCarrier: true });
+    const ids = Array.from({ length: 6 }, () => k.createKlt(951, 'prio_spin'));
+    k.step(10);
+    k.configure({ cpuCount: 2 });
+    for (let t = 0; t < 40; t += 1) {
+      k.step(1);
+      for (const kse of k.threads.allKses()) {
+        if (kse.state === 'RUNNING' && !kse.worldDriven) {
+          expect(kse.cpuId).toBeGreaterThanOrEqual(0);
+          expect(kse.cpuId).toBeLessThan(2);
+        }
+      }
+    }
+    k.step(160);
+    for (const id of ids) {
+      const kse = k.threads.getKse(id)!;
+      expect(kse.state).not.toBe('TERMINATED');
+      expect(kse.execContext.pc).toBeGreaterThan(20);
+    }
+    expect(k.verify()).toEqual([]);
+  });
+
+  it('deriveState 空子状态不误判 TERMINATED 且不写 exitTick（覆盖 S6 纯世界通道业务进程回归）', () => {
+    const k = new Kernel({ cpuCount: 2, totalFrames: 256, backgroundDaemons: false });
+    const pcb = k.createProcess('state_probe', 960, 5, { pureCarrier: true });
+    // 派生优先级矩阵：RUNNING > READY > NEW > BLOCKED > TERMINATED。
+    expect(k.processes.deriveState(pcb.pid, ['BLOCKED', 'NEW'], 10)).toBe('NEW');
+    expect(k.processes.deriveState(pcb.pid, ['TERMINATED', 'BLOCKED'], 11)).toBe('BLOCKED');
+    expect(k.processes.deriveState(pcb.pid, ['READY', 'BLOCKED'], 12)).toBe('READY');
+    expect(k.processes.deriveState(pcb.pid, ['RUNNING', 'READY'], 13)).toBe('RUNNING');
+    expect(pcb.exitTick).toBeNull();
+
+    // 空子流列表：保持当前进程状态、不写退出时刻。
+    expect(k.processes.deriveState(pcb.pid, [], 14)).toBe('RUNNING');
+    expect(pcb.exitTick).toBeNull();
+
+    // 非空全终止才写 exitTick，且重复派生幂等不覆盖首次退出 tick。
+    expect(k.processes.deriveState(pcb.pid, ['TERMINATED', 'TERMINATED'], 20)).toBe('TERMINATED');
+    expect(pcb.exitTick).toBe(20);
+    k.processes.deriveState(pcb.pid, ['TERMINATED'], 99);
+    expect(pcb.exitTick).toBe(20);
+
+    // 真实 S6 回归：pid=701 唯一业务进程的主 KSE 被标为 worldDriven 世界通道代表，内核状态汇总传空数组时不得误判进程退出。
+    const s6 = new Kernel({ scenarioId: 'S6', rootSeed: 2026001 });
+    s6.step(300);
+    const biz = s6.processes.get(701)!;
+    expect(biz).toBeDefined();
+    expect(biz.exitTick).toBeNull();
+    expect(biz.state).not.toBe('TERMINATED');
+    expect(s6.threads.byPid(701).some((item) => item.worldDriven && item.state !== 'TERMINATED')).toBe(true);
+    expect(s6.verify()).toEqual([]);
+  });
+
+  it('test_workload_kinds_behavior_and_split_io', () => {
+    // 方案 §12.1 A 组必测项：7 类负载各在独立 8 核 G4 内核跑满 3000 tick，校验磁盘/网络阻塞分离与各自行为特征。
+    const specs: Array<{ kind: WorkloadKind; model: 'KLT' | 'ULT' | 'LWP'; threads: number; lwpN: number; priority: number }> = [
+      { kind: 'IO_HEAVY', model: 'KLT', threads: 2, lwpN: 2, priority: 4 },
+      { kind: 'NET_SESSION', model: 'LWP', threads: 8, lwpN: 2, priority: 4 },
+      { kind: 'CPU_HEAVY', model: 'KLT', threads: 2, lwpN: 2, priority: 5 },
+      { kind: 'INTERACTIVE', model: 'ULT', threads: 4, lwpN: 1, priority: 3 },
+      { kind: 'BATCH', model: 'LWP', threads: 8, lwpN: 2, priority: 6 },
+      { kind: 'DAEMON', model: 'KLT', threads: 4, lwpN: 2, priority: 5 },
+      { kind: 'REALTIME', model: 'KLT', threads: 2, lwpN: 2, priority: 1 },
+    ];
+    for (const spec of specs) {
+      const k = new Kernel({ rootSeed: 7, cpuCount: 8, policyGroup: 'G4_OURS', backgroundDaemons: false });
+      const fn = `wl_test_${spec.kind.toLowerCase()}`;
+      k.loadScript(fn, getWorkloadTemplate(spec.kind));
+      const pid = 6101;
+      k.createProcess(`${spec.kind}_proc`, pid, spec.priority, {
+        role: spec.kind === 'DAEMON' ? 'DAEMON' : 'APP',
+        workloadKind: spec.kind,
+        pureCarrier: true,
+        skipUserStackOnMain: true,
+        mainScriptFunc: 'host_idle_loop',
+      });
+      const host = k.threads.byPid(pid)[0]!.kseId;
+      if (spec.model === 'KLT') {
+        for (let i = 0; i < spec.threads; i += 1) k.createKlt(pid, fn);
+      } else if (spec.model === 'ULT') {
+        for (let i = 0; i < spec.threads; i += 1) k.createUlt(pid, host, fn);
+      } else {
+        const carriers: number[] = [];
+        for (let i = 0; i < spec.lwpN; i += 1) {
+          const cid = k.spawnLwp(pid, fn);
+          if (cid > 0) carriers.push(cid);
+        }
+        const list = carriers.length > 0 ? carriers : [host];
+        for (let i = 0; i < spec.threads; i += 1) {
+          k.createUlt(pid, list[i % list.length] ?? host, fn);
+        }
+      }
+      // KLT 与 LWP 的工作流各自拥有独立 KSE/载体 KSE：终止纯睡眠占位的宿主主 KSE，使窗口统计只针对真正干活的执行流，
+      // 与 02 内 PRIORITY 用例清理主 KSE 的做法一致。ULT 是 M:1 绑定宿主模型，必须保留宿主 KSE 驱动 UCB。
+      if (spec.model !== 'ULT') k.terminateKse(host);
+      k.step(3000);
+
+      const profile = k.policy.getBehaviorProfileForPid(pid);
+      expect(profile).not.toBeNull();
+      const p = profile!;
+      const pcb = k.processes.get(pid)!;
+      const liveKses = k.threads.byPid(pid).filter((x) => x.state !== 'TERMINATED').length;
+      const liveUcbs = k.threads.ucbsByPid(pid).filter((x) => x.state !== 'TERMINATED').length;
+      expect(k.verify()).toEqual([]);
+
+      if (spec.kind === 'IO_HEAVY') {
+        // 磁盘重 I/O：规格要求 diskIoBlockedPermille >= 600（实测 1000）
+        expect(p.diskIoBlockedPermille).toBeGreaterThanOrEqual(600);
+        expect(p.netBlockedPermille).toBe(0);
+        expect(liveKses).toBeGreaterThanOrEqual(1);
+      } else if (spec.kind === 'NET_SESSION') {
+        // 网络长等会话：netBlockedPermille 高（实测 1000）、不被磁盘占用、不被误判为磁盘短寿批
+        expect(p.netBlockedPermille).toBeGreaterThanOrEqual(500);
+        expect(p.netBlockedPermille).toBeGreaterThan(p.diskIoBlockedPermille);
+        expect(p.diskIoBlockedPermille).toBe(0);
+        expect(k.policy.getBehaviorTagForPid(pid)).not.toBe('BT_IO_HEAVY_TRANSIENT');
+        expect(liveUcbs).toBeGreaterThan(0);
+      } else if (spec.kind === 'CPU_HEAVY') {
+        expect(p.diskIoBlockedPermille).toBe(0);
+        expect(p.netBlockedPermille).toBe(0);
+        expect(pcb.cpuTimeUsedTicks).toBeGreaterThan(2000);
+      } else if (spec.kind === 'INTERACTIVE') {
+        expect(p.diskIoBlockedPermille).toBe(0);
+        expect(p.netBlockedPermille).toBe(0);
+        expect(liveUcbs).toBeGreaterThan(0);
+      } else if (spec.kind === 'BATCH') {
+        expect(p.diskIoBlockedPermille).toBe(0);
+        expect(p.netBlockedPermille).toBe(0);
+        expect(pcb.cpuTimeUsedTicks).toBeGreaterThan(2000);
+      } else if (spec.kind === 'DAEMON') {
+        // 常驻服务：跑满 3000 tick 后线程池仍存活、不自行退出
+        expect(liveKses).toBeGreaterThanOrEqual(4);
+      } else if (spec.kind === 'REALTIME') {
+        expect(p.diskIoBlockedPermille).toBe(0);
+        expect(p.netBlockedPermille).toBe(0);
+        expect(liveKses).toBe(2);
+        expect(pcb.cpuTimeUsedTicks).toBeGreaterThan(1000);
+      }
+    }
   });
 });
 
