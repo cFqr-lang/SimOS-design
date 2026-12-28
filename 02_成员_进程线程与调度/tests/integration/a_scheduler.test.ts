@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Kernel } from '../../src/core/kernel';
+import { SyncIpc } from '../../src/core/sync_ipc';
 import type { KSE, MicroInstr, UCB } from '../../src/core/types';
 
 function makeWorkerScript(): MicroInstr[] {
@@ -608,6 +609,227 @@ describe('A 组差异化边界补充测试（v2.5.5）', () => {
     busyKernel.step(500);
     const freshKernel = new Kernel({ cpuCount: 2, totalFrames: 512, rootSeed: 42 });
     expect(idleKernel.getMetricsSnapshot()).toEqual(freshKernel.getMetricsSnapshot());
+  });
+
+  it('互斥锁排队等待者中途退出不污染等待队列：锁正常移交给存活等待者，无死锁、无误报孤儿锁', () => {
+    // 第 1 步：纯 SyncIpc 单元级验证——退出者从互斥锁、信号量、全局队列三类等待表同步剔除，但已持有变孤儿锁的队列不受影响
+    const sync = new SyncIpc();
+    expect(sync.lock(1, 'm', '1:10')).toBe(true);
+    expect(sync.lock(1, 'm', '1:11')).toBe(false);
+    expect(sync.lock(1, 'm', '1:12')).toBe(false);
+    sync.exit('1:11', new Set()); // 队首等待者 1:11 在未持锁状态下退出
+    const handoff = sync.unlock(1, 'm', '1:10');
+    expect(handoff).not.toBeNull();
+    expect(handoff!.next).toBe('1:12'); // 锁必须跳过热身的死标签移交给存活的 1:12
+    expect(sync.getMutex('1:m')!.ownerTag).toBe('1:12');
+    expect(sync.abnormalLockExitCount).toBe(0); // 1:11 未持锁退出，绝不产生孤儿锁
+
+    // 持有者 1:12 持锁退出变 ORPHANED：让存活标签 1:14 排在锁等待队列里，退出同时让 1:12 还排在信号量与消息队列上
+    expect(sync.lock(1, 'm', '1:14')).toBe(false);
+    sync.semInit(1, 'semA', 0);
+    expect(sync.semWait(1, 'semA', '1:12')).toBe(false);
+    expect(sync.semWait(1, 'semA', '1:13')).toBe(false);
+    sync.waitForQueue('qA', '1:12');
+    sync.exit('1:12', new Set(['1:m']));
+    expect(sync.getMutex('1:m')!.state).toBe('ORPHANED');
+    expect(sync.getMutex('1:m')!.waitQueue).toEqual(['1:14']); // 孤儿锁继续保留存活等待者但不唤醒
+    expect(sync.semPost(1, 'semA')).toBe('1:13'); // 死标签已从信号量队列剔除，许可直达存活者 1:13
+    expect(sync.dequeueQueueWaiter('qA')).toBeUndefined();
+
+    // 第 2 步：集成级真实复现——KLT B 在 MUTEX_WAIT 期间被 terminateKse 杀掉，后面的 C 必须顺利拿锁退出
+    const kernel = new Kernel({ cpuCount: 1, quantumTicks: 200, totalFrames: 256, backgroundDaemons: false });
+    const pcb = kernel.createProcess('lock_exit_app', 71, 5, { pureCarrier: true });
+    kernel.terminateKse(pcb.kseIds[0]!);
+    kernel.loadScript('lock_hold_s', [
+      { op: 'LOCK', mutexName: 'm' },
+      { op: 'LOOP', times: 1000, body: [{ op: 'TOUCH', varName: 'h' }] },
+      { op: 'UNLOCK', mutexName: 'm' },
+      { op: 'EXIT' },
+    ]);
+    kernel.loadScript('lock_wait_b', [{ op: 'LOCK', mutexName: 'm' }, { op: 'EXIT' }]);
+    kernel.loadScript('lock_wait_c', [
+      { op: 'LOCK', mutexName: 'm' },
+      { op: 'TOUCH', varName: 'critical' },
+      { op: 'UNLOCK', mutexName: 'm' },
+      { op: 'EXIT' },
+    ]);
+    kernel.createKlt(71, 'lock_hold_s');
+    const bId = kernel.createKlt(71, 'lock_wait_b');
+    const cId = kernel.createKlt(71, 'lock_wait_c');
+    const bKse = kernel.threads.getKse(bId)!;
+
+    // 捕获 B 恰好进入 MUTEX_WAIT 的时刻并将其终止（B 此时未持锁，只排在互斥锁等待队列里）
+    let killedWaitingB = false;
+    for (let t = 0; t < 300; t += 1) {
+      kernel.step(1);
+      if (bKse.state === 'BLOCKED' && bKse.blockReason === 'MUTEX_WAIT') {
+        kernel.terminateKse(bId);
+        killedWaitingB = true;
+        break;
+      }
+    }
+    expect(killedWaitingB).toBe(true);
+    kernel.step(2000); // 足够时间让持锁者完成循环解锁、唤醒 C 完成临界区并退出
+
+    expect(kernel.threads.getKse(cId)!.state).toBe('TERMINATED');
+    expect(kernel.getMetricsSnapshot().abnormalLockExitCount).toBe(0);
+    expect(kernel.getMetricsSnapshot().invalidLockOpCount).toBe(0);
+    expect(kernel.verify()).toEqual([]);
+  });
+
+  it('多核高竞争下互斥锁压力与跨进程同名锁隔离：全部 KLT 有限时间内完成临界区退出，无饥饿死锁', () => {
+    // 4 核 + 两个进程，每个进程 4 个 KLT，全部争用本进程内名为 'cs' 的同名锁（检验 ${pid}:${name} 作用域在高并发下严格隔离）
+    const kernel = new Kernel({ cpuCount: 4, quantumTicks: 20, totalFrames: 1024, backgroundDaemons: false });
+    const procs = [kernel.createProcess('cs_p1', 81, 5), kernel.createProcess('cs_p2', 82, 5)];
+    const kseIds: number[] = [];
+    const criticalScript: MicroInstr[] = [
+      { op: 'LOOP', times: 30, body: [
+        { op: 'LOCK', mutexName: 'cs' },
+        { op: 'TOUCH', varName: 'sharedCounter' },
+        { op: 'UNLOCK', mutexName: 'cs' },
+      ] },
+      { op: 'EXIT' },
+    ];
+    kernel.loadScript('cs_worker', criticalScript);
+    for (const p of procs) {
+      // 终止各进程默认主 KSE 对临界区锁统计的干扰（主 KSE 跑默认脚本不持 'cs'，保留也不影响锁，但明确终止减少噪声）
+      for (const mk of p.kseIds) kernel.terminateKse(mk);
+      for (let i = 0; i < 4; i += 1) kseIds.push(kernel.createKlt(p.pid, 'cs_worker'));
+    }
+
+    // 预算内推进直到 8 个 KLT 全部退出（若出现死锁、饥饿或锁丢失，预算耗尽仍有 KLT 未 TERMINATED）
+    let elapsed = 0;
+    for (; elapsed < 15000; elapsed += 50) {
+      const allDone = kseIds.every((id) => kernel.threads.getKse(id)!.state === 'TERMINATED');
+      if (allDone) break;
+      kernel.step(50);
+    }
+    const states = kseIds.map((id) => kernel.threads.getKse(id)!.state);
+    expect(states.every((s) => s === 'TERMINATED')).toBe(true);
+    expect(kernel.getMetricsSnapshot().abnormalLockExitCount).toBe(0);
+    // 每次 UNLOCK 都必须是合法持有者调用：若锁被错误移交或串到别的进程同名锁，这里会大于 0
+    expect(kernel.getMetricsSnapshot().invalidLockOpCount).toBe(0);
+    // 两个进程各自独立的 'cs' 锁最终都应处于空闲 FREE 状态，不残留持有标签
+    expect(kernel.processes.get(81)!.state).toBe('TERMINATED');
+    expect(kernel.processes.get(82)!.state).toBe('TERMINATED');
+    expect(kernel.verify()).toEqual([]);
+  });
+
+  it('ULT 按 5 tick 子时间片轮转只增加 ultSwitchCount、绝不增加内核 contextSwitchCount', () => {
+    // 单核上只有一个宿主载体，绑定 3 个纯计算 ULT，使第一级调度器始终无其它 KSE 竞争者
+    const kernel = new Kernel({ cpuCount: 1, quantumTicks: 20, totalFrames: 512, backgroundDaemons: false });
+    const pcb = kernel.createProcess('ult_rr_host', 110, 5, { pureCarrier: true });
+    const host = kernel.threads.getKse(pcb.kseIds[0]!)!;
+    host.ultDispatcherPid = 110;
+    kernel.loadScript('ult_rr_spin', [{ op: 'LOOP', times: 2000, body: [{ op: 'TOUCH', varName: 'a' }] }]);
+    const utids = [0, 1, 2].map(() => kernel.createUlt(110, host.kseId, 'ult_rr_spin'));
+    kernel.step(30); // 越过初始落核与创建债，进入稳定轮转阶段
+
+    const csBefore = kernel.getMetricsSnapshot().contextSwitchCount;
+    const usBefore = kernel.getMetricsSnapshot().ultSwitchCount;
+    kernel.step(300);
+    // 300 tick / 5 tick 子时间片理论轮转约 60 次；宿主一直在同一核上，第一级上下文切换数增量必须为 0
+    expect(kernel.getMetricsSnapshot().ultSwitchCount - usBefore).toBeGreaterThan(30);
+    expect(kernel.getMetricsSnapshot().contextSwitchCount - csBefore).toBe(0);
+    expect(utids.every((id) => kernel.threads.getUcb(id)!.execContext.pc > 10)).toBe(true);
+    expect(kernel.verify()).toEqual([]);
+  });
+
+  it('Fiber 不适用 5 tick 子时间片：不主动 YIELD 时即使远超 5 tick 也绝不切换到其它 Fiber', () => {
+    // 与 ULT 5 tick 轮转相对照：Fiber 永不定时抢占，只认主动 YIELD / 阻塞 / 终止
+    const kernel = new Kernel({ cpuCount: 1, quantumTicks: 20, totalFrames: 512, backgroundDaemons: false });
+    const pcb = kernel.createProcess('fib_sticky', 111, 5, { pureCarrier: true });
+    const host = kernel.threads.getKse(pcb.kseIds[0]!)!;
+    host.ultDispatcherPid = 111;
+    kernel.loadScript('fib_stubborn', [
+      { op: 'LOOP', times: 30, body: [{ op: 'TOUCH', varName: 'a' }] },
+      { op: 'YIELD' },
+    ]);
+    kernel.loadScript('fib_next', [{ op: 'TOUCH', varName: 'b' }, { op: 'YIELD' }]);
+    const f1 = kernel.threads.getUcb(kernel.createFiber(111, host.kseId, 'fib_stubborn'))!;
+    const f2 = kernel.threads.getUcb(kernel.createFiber(111, host.kseId, 'fib_next'))!;
+
+    // 推进 20 tick（已远超 5 tick 子时间片 4 倍），f1 尚未到第 30 个 TOUCH 后的 YIELD，f2 的 pc 必须保持 0
+    kernel.step(20);
+    expect(f1.execContext.pc).toBeGreaterThan(5);
+    expect(f2.execContext.pc).toBe(0);
+    expect(f1.userStackBlockId).toBe(0);
+    expect(f2.userStackBlockId).toBe(0);
+
+    kernel.step(200); // f1 后续 YIELD 后 f2 获得运行机会
+    expect(f2.execContext.pc).toBeGreaterThan(0);
+    expect(kernel.verify()).toEqual([]);
+  });
+
+  it('队列块移交后发送方退出不误回收：跨进程共享块与同进程私有块均能由接收者正常持有', () => {
+    // 场景 A：跨进程共享块——发送 KLT 把 MALLOC{shared:true} 推入队列后立刻 EXIT，块所有权已转 QUEUE: 标签，不能被发送方退出回收带走
+    const kA = new Kernel({ cpuCount: 2, quantumTicks: 20, totalFrames: 512, backgroundDaemons: false });
+    kA.loadScript('q_send_shared', [
+      { op: 'MALLOC', size: 512, shared: true, saveAs: 'b' },
+      { op: 'PUSH_Q', queueName: 'qShared', varName: 'b' },
+      { op: 'EXIT' },
+    ]);
+    kA.loadScript('q_recv_shared', [
+      { op: 'POP_Q', queueName: 'qShared', saveAs: 'got' },
+      { op: 'LOOP', times: 20, body: [{ op: 'TOUCH', varName: 'got' }] },
+      { op: 'EXIT' },
+    ]);
+    kA.createProcess('send_p', 112, 5, { pureCarrier: true });
+    kA.createProcess('recv_p', 113, 5, { pureCarrier: true });
+    const senderId = kA.createKlt(112, 'q_send_shared');
+    kA.createKlt(113, 'q_recv_shared');
+    kA.step(600);
+    const receiverKse = kA.threads.allKses().find((s) => s.pid === 113 && s.execContext.localVars.has('got'))!;
+    const sharedId = Number(receiverKse.execContext.localVars.get('got') ?? 0);
+    expect(kA.threads.getKse(senderId)!.state).toBe('TERMINATED');
+    expect(sharedId).toBeGreaterThan(0);
+    expect(kA.memory.getBlock(sharedId)).not.toBeNull();
+    expect(kA.verify()).toEqual([]);
+
+    // 场景 B：同进程私有块——发送线程 EXIT 只回收自身栈与自持业务块，已推入队列并转交同进程接收线程的块保持有效
+    const kB = new Kernel({ cpuCount: 1, quantumTicks: 20, totalFrames: 512, backgroundDaemons: false });
+    kB.loadScript('q_send_priv', [
+      { op: 'MALLOC', size: 512, saveAs: 'b' },
+      { op: 'PUSH_Q', queueName: 'qPriv', varName: 'b' },
+      { op: 'EXIT' },
+    ]);
+    kB.loadScript('q_recv_priv', [{ op: 'POP_Q', queueName: 'qPriv', saveAs: 'got' }]);
+    kB.createProcess('intra_p', 114, 5, { pureCarrier: true });
+    const aId = kB.createKlt(114, 'q_send_priv');
+    const bId = kB.createKlt(114, 'q_recv_priv');
+    kB.step(600);
+    const privId = Number(kB.threads.getKse(bId)!.execContext.localVars.get('got') ?? 0);
+    expect(kB.threads.getKse(aId)!.state).toBe('TERMINATED');
+    expect(privId).toBeGreaterThan(0);
+    expect(kB.memory.getBlock(privId)).not.toBeNull();
+    expect(kB.verify()).toEqual([]);
+  });
+
+  it('非定时阻塞 MUTEX_WAIT 的 blockUntilTick=-1 不会被定时器到期扫描（wakeExpired）误唤醒', () => {
+    const kernel = new Kernel({ cpuCount: 1, quantumTicks: 20, totalFrames: 512, backgroundDaemons: false });
+    kernel.createProcess('same_lock_p', 115, 5, { pureCarrier: true });
+    kernel.loadScript('hold_never_rel', [
+      { op: 'LOCK', mutexName: 'never' },
+      { op: 'LOOP', times: 2000, body: [{ op: 'TOUCH', varName: 'z' }] },
+    ]);
+    kernel.loadScript('wait_never_wake', [
+      { op: 'LOCK', mutexName: 'never' },
+      { op: 'TOUCH', varName: 'z' },
+    ]);
+    // 必须同处一个 pid 才会争用 ${pid}:never 同一把进程内锁
+    kernel.createKlt(115, 'hold_never_rel');
+    const waiterId = kernel.createKlt(115, 'wait_never_wake');
+    const waiter = kernel.threads.getKse(waiterId)!;
+    kernel.step(100);
+    expect(waiter.state).toBe('BLOCKED');
+    expect(waiter.blockReason).toBe('MUTEX_WAIT');
+    const pcBlocked = waiter.execContext.pc;
+    kernel.step(500);
+    expect(waiter.state).toBe('BLOCKED');
+    expect(waiter.blockReason).toBe('MUTEX_WAIT');
+    expect(waiter.blockUntilTick).toBe(-1);
+    expect(waiter.execContext.pc).toBe(pcBlocked);
+    expect(kernel.verify()).toEqual([]);
   });
 });
 

@@ -128,7 +128,8 @@ export class SyncIpc {
    * 执行流（KSE 或 UCB）退出清理：
    *  - heldMutexIds 非空：对应锁置 ORPHANED、ownerTag=null、waitQueue 原样保留（等待者继续阻塞不唤醒），
    *    每把孤儿锁累加 abnormalLockExitCount 并返回孤儿锁数量；
-   *  - 从信号量与队列等待列表移除自身 tag；清空传入的 heldMutexIds。
+   *  - 从互斥锁等待队列、信号量与队列等待列表中移除自身 tag（防止退出者残留队首导致后续 unlock 把锁移交给死标签造成锁丢失）；
+   *    清空传入的 heldMutexIds。
    */
   exit(tag: string, heldMutexIds: Set<string>): number {
     let orphaned = 0;
@@ -142,10 +143,15 @@ export class SyncIpc {
         orphaned += 1;
       }
     }
-    // 清空入参持锁集合；随后从所有信号量等待队列和队列等待表中剔除自身 tag，防止退出后仍被 SEM_POST/PUSH_Q 唤醒。
+    // 清空入参持锁集合；随后从所有互斥锁等待队列、信号量等待队列和队列等待表中剔除自身 tag。
+    // 注意：剔出互斥锁 waitQueue 的只是“尚未拿到锁的排队标签”，已持有锁集合里的 ORPHANED 表项绝不清理（其存活等待者仍继续阻塞）。
     heldMutexIds.clear();
     this.abnormalLockExitCount += orphaned;
 
+    for (const record of this.mutexes.values()) {
+      const idx = record.waitQueue.indexOf(tag);
+      if (idx >= 0) record.waitQueue.splice(idx, 1);
+    }
     for (const record of this.semaphores.values()) {
       const idx = record.waitQueue.indexOf(tag);
       if (idx >= 0) record.waitQueue.splice(idx, 1);
