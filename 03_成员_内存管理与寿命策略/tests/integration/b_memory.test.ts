@@ -985,9 +985,23 @@ describe('B 组：零预留池、标准 MMU、合并腾空、DMA 延迟、G3 配
 
   test('test_kernel_anchor_tag_and_stack_release_guard', () => {
     /*
-     * 方案 §12.1 点名的锚点与栈保护契约。这里保留文档原名，方便验收时直接按
-     * 测试名检索；覆盖 MemoryManager 负责的 ①锚点标签、②创建者退出不误杀缓存、
-     * ③用户通道拒绝释放/入队栈块三部分。fd/inode 索引的 A 侧关闭语义仍由设备层测试负责。
+     * 方案 §12.1 同名四点的 03/MemoryManager 单测边界对照（按原文 ①～④ 核对）：
+     *
+     * ① 锚点桶归属：本用例完整覆盖。KERNEL_BUFFER 由 M 直接分配后必须只挂
+     *    'KERNEL:ANCHOR'，计入同标签 holderBlocks 桶，且 isBusinessUserBlock=false。
+     * ② 清扫不误杀：本用例覆盖 M 侧“发起 KSE 的 holder 桶退出清扫后，锚点缓存仍
+     *    freed=false、仍留在 ANCHOR 桶”，并验证仅由 A 完成索引摘除后调
+     *    kernelFreeInternal('ANCHOR_CLOSE') 才能释放。完整的“真实 IO_READ 分配 ->
+     *    同进程单 KSE 退出 -> 同进程再次 sys_read 命中同一 READY 块 -> 最后 fd 关闭
+     *    使 inodeOpenCount=0 并走 devices.closeAnchor 清 pageCache”跨层链路归 01/设备层，
+     *    由 01_组长_架构与内核/tests/integration/integration.test.ts 的
+     *    test_pagecache_eviction_no_stale_blockid 及设备层用例核对；本文件下方的
+     *    test_pagecache_eviction_no_stale_blockid 只补 M 回调/开关/旧 blockId 不复用。
+     * ③ 栈保护：本用例完整覆盖 M 负责部分——内核栈/用户栈均非业务块，sys_free 与
+     *    PUSH_Q 两条用户通路拒绝释放/入队，invalidFreeCount 对称增加且块不动。
+     * ④ waitQueue 混排 KSE/UCB：不属于 MemoryManager 单测。waitQueue、FIFO 唤醒和
+     *    ExecContext 收尾由 02 的 SyncIpc 与 01 的 Kernel 总装负责，跨层混排用例应在
+     *    01 内核集成测试补充，本用例不伪造 M 层接口来替代它。
      */
     const mem = new MemoryManager(32, makeDeps(), { groupId: 'G4_OURS', kConfig: 3 });
     const cache = mem.sysAlloc(makeReq(9, 4096, {
