@@ -1,0 +1,23 @@
+# SimOS 无头实验容器（01 维护，设计 §10.1、§10.4）
+# 默认 CMD 为方案规定的 3 种子快速冒烟（--seeds 3，输出到 /work/results，由 compose 挂载回宿主机 ./results）。
+# 跑正式全量示例：docker compose run --rm experiments npx tsx tools/run_experiments.ts --seeds 30
+FROM node:24-alpine
+WORKDIR /srcpkgs
+
+# 国内镜像仅通过显式环境变量传入（设计 §10.2），不写入任何 .npmrc 或 package-lock.json。
+ARG NPM_CONFIG_REGISTRY=https://registry.npmjs.org
+ENV NPM_CONFIG_REGISTRY=${NPM_CONFIG_REGISTRY}
+
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+# 复制仓库源码（.dockerignore 已排除 node_modules/dist/release/exe 等宿主机产物），合并为方案 §9.2 单树 /work。
+COPY . .
+RUN node ./scripts/merge_mirror.mjs --repo-root /srcpkgs --out /work \
+    && mv /srcpkgs/node_modules /work/node_modules \
+    && cd /work && rm -rf /srcpkgs \
+    && node scripts/check_boundaries.mjs \
+    && npx tsc -p tsconfig.json --noEmit
+
+WORKDIR /work
+CMD ["npx", "tsx", "tools/run_experiments.ts", "--seeds", "3"]

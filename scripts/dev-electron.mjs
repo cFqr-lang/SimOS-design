@@ -1,8 +1,8 @@
 /**
  * 本地开发启动脚本（不依赖根 package.json scripts，从任意 cwd 均可运行）：
- *  1. 启动 01 配置的 Vite dev server（127.0.0.1:5173 --strictPort）；
+ *  1. 启动根 vite.config.ts 配置的 Vite dev server（127.0.0.1:5173 --strictPort）；
  *  2. 轮询 HTTP 200（最长 30s，250ms 间隔）确认就绪；
- *  3. 清除 ELECTRON_RUN_AS_NODE 后启动真实 Electron 二进制加载 electron/main.cjs。
+ *  3. 清除 ELECTRON_RUN_AS_NODE 后启动真实 Electron 二进制加载根 electron/main.cjs。
  * 子进程退出时清理另一个子进程并透传退出码。
  */
 import { spawn } from 'node:child_process';
@@ -11,13 +11,12 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import electronPath from 'electron';
 
-// 路径常量全部锚定脚本自身位置，不依赖调用者 cwd：rootDir 用于定位仓库根 node_modules 里的 vite 入口。
-const leaderDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const rootDir = path.resolve(leaderDir, '..');
+// 路径常量全部锚定脚本自身位置（根 scripts/ 目录），不依赖调用者 cwd。
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEV_URL = 'http://127.0.0.1:5173';
 const viteScript = path.join(rootDir, 'node_modules', 'vite', 'bin', 'vite.js');
-const viteConfig = path.join(leaderDir, 'vite.config.ts');
-const electronMain = path.resolve(leaderDir, 'electron', 'main.cjs');
+const viteConfig = path.join(rootDir, 'vite.config.ts');
+const electronMain = path.join(rootDir, 'electron', 'main.cjs');
 // 使用独立临时用户数据目录，避免开发实例与已安装实例或残留单实例锁冲突。
 const userDataDir = path.join(os.tmpdir(), 'simos-dev-userdata');
 
@@ -57,7 +56,7 @@ export async function startDevElectron() {
     '--port', '5173',
     '--strictPort',
   ], {
-    cwd: leaderDir,
+    cwd: rootDir,
     stdio: 'inherit',
     shell: false,
     env: cleanEnv(),
@@ -104,7 +103,7 @@ export async function startDevElectron() {
     '--disable-gpu',
     `--user-data-dir=${userDataDir}`,
   ], {
-    cwd: leaderDir,
+    cwd: rootDir,
     stdio: 'inherit',
     shell: false,
     env: cleanEnv({

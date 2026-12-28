@@ -12,8 +12,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Kernel } from '../../src/core/kernel';
 import type { KernelAllocRequest, KernelOptions, MonitorEvent, SlabPageInfo } from '../../src/core/types';
 import { runBatch, runExperimentJob, type ExperimentJobInput } from '../../src/world/batch_entry';
-import { buildScenarioPlan } from '../../src/world/scenarios';
-import { SITE_S2_FAST, SITE_S2_SLOW, SITE_S6_BIZ } from '../../src/world/templates';
+import { buildScenarioPlan } from '../../../04_成员_设备世界与可视化/src/world/scenarios';
+import { SITE_S2_FAST, SITE_S2_SLOW, SITE_S6_BIZ } from '../../../04_成员_设备世界与可视化/src/world/templates';
 import {
   computeSelfcheckLines,
   formatSelfcheckLine,
@@ -21,9 +21,9 @@ import {
   SELFcheck_SEEDS,
   SELFcheck_TICKS,
 } from '../../src/world/selfcheck';
-import { decideOracleAllocation } from '../../tools/oracle_policy';
-import { createG5AllocationOverride, inferOracleLifeClass } from '../../tools/g5_bridge';
-import { pickBestFitPage, pickG6Page, isPageCompatibleForRequest } from '../../src/core/memory/slab';
+import { decideOracleAllocation } from '../../../03_成员_内存管理与寿命策略/tools/oracle_policy';
+import { createG5AllocationOverride, inferOracleLifeClass } from '../../../03_成员_内存管理与寿命策略/tools/g5_bridge';
+import { pickBestFitPage, pickG6Page, isPageCompatibleForRequest } from '../../../03_成员_内存管理与寿命策略/src/core/memory/slab';
 import {
   buildMatrixJobs,
   buildSummaryCsv,
@@ -33,8 +33,8 @@ import {
   serializeRawRunsCsv,
   sortExperimentRows,
   type SummaryReportMeta,
-} from '../../tools/experiment_matrix';
-import { runJobsWithPool, runExperimentCli } from '../../tools/run_experiments';
+} from '../../../04_成员_设备世界与可视化/tools/experiment_matrix';
+import { runJobsWithPool, runExperimentCli } from '../../../04_成员_设备世界与可视化/tools/run_experiments';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DIR_01 = path.resolve(TEST_DIR, '../..');
@@ -229,7 +229,7 @@ describe('跨机一致性自检', () => {
     const fps = lines1.map((l) => l.split('fingerprint=')[1]);
     expect(new Set(fps).size).toBe(3);
 
-    const scriptPath = path.join(DIR_01, 'scripts', 'selfcheck.ts');
+    const scriptPath = path.resolve(DIR_01, '..', 'scripts', 'selfcheck.ts');
     const child = spawnSync(process.execPath, ['--import', pathToFileURL(TSX_LOADER).href, scriptPath], {
       cwd: os.tmpdir(),
       encoding: 'utf8',
@@ -539,5 +539,111 @@ describe('§12.1 D 组契约接线与机制真实性测试', () => {
     expect(s1.metrics.phaseFlipLag1Ticks).toBe(-1);
     expect(s1.metrics.phaseFlipLag2Ticks).toBe(-1);
     expect(s1.metrics.phaseFlipLagMeanTicks).toBe(-1);
+  }, 120000);
+
+  test('test_contract_wiring_single_event_and_oracle_param', () => {
+    /*
+     * 方案 §12.1 精确同名契约接线用例（① Monitor 单路无重复投递且 QUEUE_TRANSFER 不涨 windowSamples；
+     * ② G5 第 4 参 queryCurrentOrdinals 闭包；③ DMA 公开 pin/complete 入口解钉归零）。
+     */
+    // ① 跑含 MALLOC、PUSH_Q/POP_Q 与 FREE 的真实脚本负载，spy 统计每次到达 policy.onKernelEvent 的事件引用次数
+    const kBus = new Kernel({ rootSeed: 23, cpuCount: 2, policyGroup: 'G4_OURS', backgroundDaemons: false });
+    kBus.createProcess('bus_q', 501);
+    kBus.loadScript('q_loop', [
+      {
+        op: 'LOOP',
+        times: 40,
+        body: [
+          { op: 'MALLOC', size: 128, saveAs: 'a' },
+          { op: 'PUSH_Q', queueName: 'q1', varName: 'a' },
+          { op: 'POP_Q', queueName: 'q1', saveAs: 'b' },
+          { op: 'FREE', varName: 'b' },
+        ],
+      },
+    ]);
+    const kseBus = kBus.createKlt(501, 'q_loop');
+    expect(kseBus).toBeGreaterThan(0);
+
+    const origOnEvent = kBus.policy.onKernelEvent.bind(kBus.policy);
+    const delivered: MonitorEvent[] = [];
+    const counts = new WeakMap<MonitorEvent, number>();
+    let queueTransferEvents = 0;
+    kBus.policy.onKernelEvent = (ev: MonitorEvent): void => {
+      delivered.push(ev);
+      counts.set(ev, (counts.get(ev) ?? 0) + 1);
+      if (ev.type === 'QUEUE_TRANSFER') {
+        queueTransferEvents += 1;
+        const typedEvent: MonitorEvent = ev; // QUEUE_TRANSFER 属于 MonitorEvent 联合类型，类型断言直接通过
+        expect(typedEvent.type).toBe('QUEUE_TRANSFER');
+        const blk = kBus.memory.getBlock(ev.blockId);
+        if (blk) {
+          const beforeSamples = kBus.policy.getContextDebugInfo(blk.allocSiteId, blk.isShared, kBus.tick).windowSamples;
+          origOnEvent(ev);
+          const afterSamples = kBus.policy.getContextDebugInfo(blk.allocSiteId, blk.isShared, kBus.tick).windowSamples;
+          expect(afterSamples).toBe(beforeSamples); // QUEUE_TRANSFER 不使 windowSamples 增加
+          return;
+        }
+      }
+      origOnEvent(ev);
+    };
+    kBus.step(800);
+    expect(delivered.length).toBeGreaterThan(0);
+    expect(queueTransferEvents).toBeGreaterThan(0); // 负载确实产生了队列换标签事件
+    const types = new Set(delivered.map((e) => e.type));
+    expect(types.has('ALLOC')).toBe(true);
+    expect(types.has('FREE')).toBe(true);
+    for (const ev of delivered) expect(counts.get(ev)).toBe(1); // 每次发射恰好 1 次到达 policy
+    expect(new Set(delivered).size).toBe(delivered.length);
+
+    // ② G5 第 4 参 queryCurrentOrdinals 闭包：不持有 MemoryDeps，只凭第 4 参读取三元组且与普通脚本 siteCallCounts 一致
+    let scriptOrdinalHits = 0;
+    const oracleOverride: KernelAllocOverride = (req, zones, pressure, queryCurrentOrdinals) => {
+      const ord = queryCurrentOrdinals(req.allocSiteId);
+      expect('logicalTaskOrdinal' in req).toBe(false);
+      if (ord !== null && ord.logicalTaskOrdinal >= 0) {
+        const execCtx = req.creatorUtid !== null
+          ? kScriptG5.threads.getUcb(req.creatorUtid)?.execContext
+          : kScriptG5.threads.getKse(req.kseId)?.execContext;
+        if (execCtx && execCtx.siteCallCounts.has(req.allocSiteId)) {
+          expect(ord.siteCallOrdinalInTask).toBe(execCtx.siteCallCounts.get(req.allocSiteId));
+          expect(ord.siteCallOrdinalInTask).toBeGreaterThanOrEqual(1);
+          scriptOrdinalHits += 1;
+        }
+      }
+      const life = ord === null ? 'UNKNOWN' : inferOracleLifeClass('S2', req.allocSiteId, ord.refTick);
+      return decideOracleAllocation(req, zones, pressure, life, 3);
+    };
+    const kScriptG5 = new Kernel({ rootSeed: 31, cpuCount: 4, policyGroup: 'G5_ORACLE', decideAllocationOverride: oracleOverride });
+    kScriptG5.loadScenario('S2', 31);
+    kScriptG5.step(1500);
+    expect(scriptOrdinalHits).toBeGreaterThan(0);
+
+    // ③ DMA 公开入口：pinBufferForDma 钉住 -> KSE 退出转延迟回收 -> completeDmaIo 模拟 IRQ1 解钉 -> 块释放且延迟计数归 0
+    const kDma = new Kernel({ cpuCount: 2, totalFrames: 128, policyGroup: 'G4_OURS', backgroundDaemons: false });
+    const pidDma = kDma.createProcess('dma_public_proc', 660).pid;
+    const kseDma = kDma.createKlt(pidDma, 'dma_noop');
+    const allocDma = kDma.memory.sysAlloc({
+      pid: pidDma, kseId: kseDma, creatorUtid: null, sizeBytes: 512, isShared: false,
+      isKernelOwned: false, isKernelStack: false, channel: 'BUSINESS',
+      allocSiteId: 'dma_public_entry_site', anchor: null, tick: kDma.tick,
+    });
+    expect(allocDma.ok).toBe(true);
+    const dmaBlockId = allocDma.blockId;
+    const dmaPfn = kDma.memory.getBlock(dmaBlockId)!.pfns[0]!;
+    expect(kDma.memory.pinBufferForDma(dmaBlockId, dmaPfn)).toBe(true);
+    expect(kDma.memory.getBlock(dmaBlockId)!.dmaPinCount).toBe(1);
+    expect(kDma.memory.sysFree(pidDma, kseDma, null, dmaBlockId, kDma.tick)).toBe(false); // 钉住期间不可 free
+
+    kDma.terminateKse(kseDma); // 退出延迟回收，不立即释放物理块
+    const deferredBlk = kDma.memory.getBlock(dmaBlockId)!;
+    expect(deferredBlk.freed).toBe(false);
+    expect(deferredBlk.pendingExitReclaim).toBe(true);
+
+    kDma.memory.completeDmaIo(dmaBlockId, dmaPfn, kDma.tick); // IRQ1 完成解钉收尾
+    expect(kDma.memory.getBlock(dmaBlockId)!.freed).toBe(true);
+    expect(kDma.memory.getBlock(dmaBlockId)!.dmaPinCount).toBe(0);
+    expect(kDma.memory.getBlock(dmaBlockId)!.pendingExitReclaim).toBe(false);
+    expect(kDma.memory.getDeferredBlockCount()).toBe(0);
+    expect(kDma.verify()).toEqual([]);
   }, 120000);
 });

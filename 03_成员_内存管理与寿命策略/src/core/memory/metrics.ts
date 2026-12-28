@@ -50,8 +50,10 @@ export class MetricsSampler {
       this.idleFrameSampleSum += input.freePoolFrames;
       if (input.freePoolFrames === 0) this.emptySampleCount += 1;
       this.sumStrandedSampledBytes += input.strandedBytes;
-      // 页内滞留浪费率按固定总容量千分比计入累加器。
-      this.strandedWastePermilleSum += Math.floor((input.strandedBytes * 1000) / this.totalBytes);
+      // 页内滞留浪费率按固定总容量千分比计入累加器。这里保留未取整的千分比：
+      // 单点小于约 16.8KB 时先 floor 会变成 0，多个非零采样最终都“塌缩”为零；
+      // 累加完整精度、期末求时间均值时再 floor，才符合 §8.2 的时间平均口径。
+      this.strandedWastePermilleSum += (input.strandedBytes * 1000) / this.totalBytes;
     }
     // 循环结束后一次性推进时钟游标；即使中途无采样点跨过，也要记录已推进到 target。
     this.currentTick = target;

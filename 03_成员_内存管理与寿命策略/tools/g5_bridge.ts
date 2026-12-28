@@ -3,8 +3,8 @@
  * 位于 tools/ 目录：唯一允许引用 oracle_policy 的实验层，绝不进入 src/。
  * 仅通过第 4 参 queryCurrentOrdinals 查询当前序号三元组，不持有任何 MemoryDeps 实例。
  */
-import type { KernelOptions, LifeClass } from '../src/core/types';
-import { getPlannedHoldRange } from '../src/world/planned_hold';
+import type { KernelOptions, LifeClass } from '../../01_组长_架构与内核/src/core/types';
+import { getPlannedHoldRange } from '../../04_成员_设备世界与可视化/src/world/planned_hold';
 import { decideOracleAllocation } from './oracle_policy';
 
 // 由负载模板声明的计划持有区间中点推断先知意图寿命档：≤200 判 FAST、≥2000 判 SLOW，介于其间判 NORMAL。

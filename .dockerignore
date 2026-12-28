@@ -1,0 +1,26 @@
+# 根级 Docker 构建上下文忽略规则（01 维护，设计 §10.4：杜绝宿主机 node_modules 污染 Alpine 容器）
+node_modules
+**/node_modules
+dist
+**/dist
+release
+**/release
+results
+**/results
+reports/generated
+**/reports/generated
+*.exe
+*.dmg
+.git
+.github
+.idea
+.screenshots
+.workbuddy
+__pycache__
+**/__pycache__
+*.pyc
+*.tsbuildinfo
+*.log
+.DS_Store
+Thumbs.db
+.npmrc

@@ -1,5 +1,5 @@
 /** 场景纯数据计划类型（设计 §7.3、§7.4、§7.4.1）。场景生成器只产数据，两个 Kernel 实例加载同一对象即可同源对比。 */
-import type { ProcessRole, WorkloadKind } from '../core/types';
+import type { ProcessRole, WorkloadKind } from '../../../01_组长_架构与内核/src/core/types';
 
 // 场景唯一标识枚举：S1~S6 正式场景、H-S1/H-S2 留出集、CUSTOM 自定义场景。
 export type ScenarioId = 'S1' | 'S2' | 'S3' | 'S4' | 'S5' | 'S6' | 'H-S1' | 'H-S2' | 'CUSTOM';

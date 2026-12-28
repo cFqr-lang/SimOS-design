@@ -1,5 +1,5 @@
 /** 全形态负载微指令模板：只描述行为，绝不写寿命标签（设计 §3.2.2、§7.2）。 */
-import { buildAllocSiteId, type MicroInstr, type WorkloadKind } from '../core/types';
+import { buildAllocSiteId, type MicroInstr, type WorkloadKind } from '../../../01_组长_架构与内核/src/core/types';
 import { loadFunction } from './interpreter';
 
 // 7 种负载枚举到规范模板函数名的映射；模板字典也会按枚举原名与 wl_* 名双注册。

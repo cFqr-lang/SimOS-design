@@ -9,17 +9,17 @@
  */
 import { Kernel } from '../core/kernel';
 import type { KernelOptions, MetricsSnapshot, PolicySwitches } from '../core/types';
-import { SCENARIO_IDS, type ScenarioId } from './scenario_types';
-import { buildScenarioPlan } from './scenarios';
+import { SCENARIO_IDS, type ScenarioId } from '../../../04_成员_设备世界与可视化/src/world/scenario_types';
+import { buildScenarioPlan } from '../../../04_成员_设备世界与可视化/src/world/scenarios';
 import { computeRunFingerprint } from './fingerprint';
-import { SITE_S6_BIZ } from './templates';
+import { SITE_S6_BIZ } from '../../../04_成员_设备世界与可视化/src/world/templates';
 import type {
   BatchResult, ExperimentJob, ExperimentRow, RunBatchOptions,
 } from './batch_types';
 
 export type { BatchResult, ExperimentJob, ExperimentRow, RunBatchOptions } from './batch_types';
 
-/** ExperimentJob 兼容 T2/T3 场景列名（batch_types.ts 中 scenarioId 仅声明了 ScenarioId | 'T1'）。 */
+/** 矩阵 JSON/CLI 入参兼容类型：ExperimentJob 已声明 ScenarioId | 'T1' | 'T2' | 'T3'，此处放宽到 string 以兼容外部原始配置解析。 */
 export type ExperimentJobInput = Omit<ExperimentJob, 'scenarioId'> & { scenarioId: string };
 
 /** 旧三参签名的可选项（向后兼容早期 determinism 测试与 UI 调用）。 */

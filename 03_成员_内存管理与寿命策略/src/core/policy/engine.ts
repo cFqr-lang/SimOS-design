@@ -3,7 +3,7 @@
 import type {
   AllocDecision, BehaviorTag, GlobalPressureView, IPolicyEngine, KernelAllocRequest,
   LifecycleEstimate, MonitorEvent, PolicySwitches, TickPolicyAdvice, ZoneConfig, ZoneSummary,
-} from '../types';
+} from '../../../../01_组长_架构与内核/src/core/types';
 import type { PolicyGroupId } from './preset_types';
 import { getPolicyPreset, getZonePresets } from './presets';
 import { LifecycleMonitor } from './lifecycle_monitor';
@@ -113,8 +113,11 @@ export class PolicyEngine implements IPolicyEngine {
     this.lastTick = tick;
     this.monitor.onTick(tick);
     const advice: TickPolicyAdvice = { suggestCompact: false, targetZone: 'ALL', maxReclaimPages: 16 };
-    // 三道前置闸门任一不过即返回不建议：① G1/G2 基线本身关合并腾空；② compaction 开关关闭（如 A5）；③ 距上次建议不足 200 tick 冷却期。
-    const isBaseline = this.groupId === 'G1_FF' || this.groupId === 'G2_BF' || this.groupId === 'G1' || this.groupId === 'G2';
+    // 三道前置闸门任一不过即返回不建议：① 经典全局放置基线（G1/G2/C1/C2/C3）本身关合并腾空；
+    // ② compaction 开关关闭（如 A5）；③ 距上次建议不足 200 tick 冷却期。
+    // 新增 C 组也走同一基线闸门，避免外部运行中打开开关后，界面建议了 GLOBAL 算法不做的后台整理。
+    const isBaseline = this.groupId === 'G1_FF' || this.groupId === 'G2_BF' || this.groupId === 'G1' || this.groupId === 'G2'
+      || this.groupId.startsWith('C1_') || this.groupId.startsWith('C2_') || this.groupId.startsWith('C3_');
     if (isBaseline || !this.switches.enable_compaction || tick - this.lastCompactTick < 200) return advice;
 
     // 非紧急整理触发条件 A（半满滞留驱动）：挑出非共享 Slab 半满页占比超过 30%（retainedPermille>300）的最差区。

@@ -1,0 +1,21 @@
+# SimOS 辅助网页预览镜像（01 维护，设计 §10.4；仅作浏览器临时预览，主交付物仍是 Electron 桌面软件）
+FROM node:24-alpine AS builder
+WORKDIR /srcpkgs
+
+ARG NPM_CONFIG_REGISTRY=https://registry.npmjs.org
+ENV NPM_CONFIG_REGISTRY=${NPM_CONFIG_REGISTRY}
+
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+# 复制源码（.dockerignore 已排除 node_modules/dist/release 等产物）并合并成单树 /app 后构建。
+COPY . .
+RUN node ./scripts/merge_mirror.mjs --repo-root /srcpkgs --out /app \
+    && mv /srcpkgs/node_modules /app/node_modules \
+    && cd /app && rm -rf /srcpkgs \
+    && node node_modules/vite/bin/vite.js build --config vite.config.ts
+
+FROM nginx:alpine
+COPY --from=builder /app/dist /usr/share/nginx/html
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]

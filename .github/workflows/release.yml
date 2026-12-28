@@ -1,0 +1,94 @@
+# SimOS 云端双平台构建与发布（01 维护，设计 §10.3、§11.1）
+# 触发方式：推送 v* 标签（如 v1.0.0）自动构建 Windows + macOS 包并发布 GitHub Releases；也支持手动 workflow_dispatch 验证产物。
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies (npm ci)
+        run: npm ci --no-audit --no-fund
+        env:
+          NPM_CONFIG_REGISTRY: ${{ vars.NPM_CONFIG_REGISTRY || 'https://registry.npmjs.org' }}
+
+      - name: Run SimOS verify gates
+        run: npm run verify
+        env:
+          NPM_CONFIG_REGISTRY: ${{ vars.NPM_CONFIG_REGISTRY || 'https://registry.npmjs.org' }}
+
+      - name: Build Windows portable and NSIS packages
+        if: runner.os == 'Windows'
+        run: npm run pack:win
+
+      - name: Build macOS dmg and zip with ad-hoc signing
+        if: runner.os == 'macOS'
+        run: npm run pack:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SimOS-${{ matrix.os }}-packages
+          if-no-files-found: error
+          path: |
+            release/*.exe
+            release/*.dmg
+            release/*.zip
+            release/macOS首次打开说明.txt
+            release/build-info.json
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout scripts for zip merge
+        uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          pattern: SimOS-*-packages
+          merge-multiple: true
+
+      - name: Build combined delivery zip (SimOS-v1.0.0)
+        run: node scripts/pack_desktop.mjs --zip-only
+
+      - name: Publish to GitHub Releases
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release/*.exe release/*.dmg release/*.zip release/*.txt release/build-info.json \
+            --title "SimOS ${GITHUB_REF_NAME}" \
+            --notes "SimOS v1.0.0 桌面仿真软件发布包：含 Windows 便携版 SimOS-Portable-1.0.0.exe 与 NSIS 安装包 SimOS-Setup-1.0.0.exe、macOS arm64/x64 dmg 与 zip（ad-hoc 签名，首次打开请见 macOS首次打开说明.txt），以及整合交付压缩包。Windows 未签名包如出现 SmartScreen 提示，请点“更多信息 → 仍要运行”（见方案 §10.5）。" || \
+          gh release upload "${GITHUB_REF_NAME}" release/*.exe release/*.dmg release/*.zip release/*.txt release/build-info.json --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

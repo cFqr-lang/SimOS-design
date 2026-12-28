@@ -1,5 +1,5 @@
-import { Kernel } from '../core/kernel';
-import type { ExecContext, KSE, MicroInstr, UCB, WorkloadKind } from '../core/types';
+import { Kernel } from '../../../01_组长_架构与内核/src/core/kernel';
+import type { ExecContext, KSE, MicroInstr, UCB, WorkloadKind } from '../../../01_组长_架构与内核/src/core/types';
 import { getWorkloadTemplate } from '../world/templates';
 import {
   BEHAVIOR_TAG_TEXT, STATE_TEXT, blockReasonText, el, get2dContext,

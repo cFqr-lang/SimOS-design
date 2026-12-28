@@ -8,11 +8,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { checkBoundaries } from '../../scripts/check_boundaries.mjs';
+import { checkBoundaries } from '../../../scripts/check_boundaries.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DIR_01 = path.resolve(TEST_DIR, '../..');
-const BOUNDARY_SCRIPT = path.resolve(DIR_01, 'scripts/check_boundaries.mjs');
+const REPO_ROOT = path.resolve(DIR_01, '..');
+const BOUNDARY_SCRIPT = path.resolve(REPO_ROOT, 'scripts/check_boundaries.mjs');
 
 const tempDirs = [];
 afterEach(() => {
@@ -40,7 +41,7 @@ describe('边界与公平性 AST 检查（盲测）', () => {
   });
 
   test('CLI 从仓库根、01 目录和无关临时目录运行都退出码 0（不依赖 process.cwd()）', () => {
-    for (const cwd of [path.resolve(DIR_01, '..'), DIR_01, os.tmpdir()]) {
+    for (const cwd of [REPO_ROOT, DIR_01, os.tmpdir()]) {
       const res = spawnSync(process.execPath, [BOUNDARY_SCRIPT], { cwd, encoding: 'utf8', timeout: 30000 });
       expect(res.status, `cwd=${cwd} stderr=${res.stderr}`).toBe(0);
     }
@@ -139,4 +140,66 @@ describe('边界与公平性 AST 检查（盲测）', () => {
     const errs = checkBoundaries(root);
     expect(errs.filter((e) => e.includes('oracle_policy')).length).toBe(5);
   });
+
+  test('⑧ 策略 ./ 同目录白名单不得借 ./../ 或反斜杠跳目录逃逸', () => {
+    const badRoot = makeFixture({
+      'src/core/policy/esc1.ts': "import { k } from './../kernel';\nexport const a = k;\n",
+      'src/core/policy/esc2.ts': "import { m } from './sub/../../memory/pool';\nexport const b = m;\n",
+      'src/core/policy/esc3.ts': "import { w } from '.\\..\\world\\scenarios';\nexport const c = w;\n",
+    });
+    expect(checkBoundaries(badRoot).length).toBe(3);
+
+    const okRoot = makeFixture({
+      'src/core/policy/ok_sub.ts': [
+        "import { selectZone } from './router';",
+        "import { mulberry32 } from '../prng';",
+        'export const ok = [selectZone, mulberry32(1)] as const;',
+      ].join('\n'),
+    });
+    expect(checkBoundaries(okRoot)).toEqual([]);
+  });
+
+  test('⑨ 无同级 01–04 目录的合并单树中无参 CLI 真实扫描文件而非空转，且空目录拒绝假通过', () => {
+    const root = makeFixture({
+      'src/core/policy/ok.ts': "import type { ZoneId } from '../types';\nexport const v: ZoneId = 'Z_NORMAL';\n",
+      'scripts/check_boundaries.mjs': fs.readFileSync(BOUNDARY_SCRIPT, 'utf8'),
+    });
+    // 脚本在合并单树 scripts/ 下需能解析 typescript 包：用 junction 指向仓库根 node_modules（无需管理员权限、跨盘可用）。
+    const repoNm = path.join(REPO_ROOT, 'node_modules');
+    const linkJunction = (dir) => {
+      try {
+        fs.symlinkSync(repoNm, path.join(dir, 'node_modules'), 'junction');
+      } catch {
+        fs.symlinkSync(repoNm, path.join(dir, 'node_modules'), 'dir');
+      }
+    };
+    linkJunction(root);
+    try {
+      const good = spawnSync(process.execPath, [path.join(root, 'scripts/check_boundaries.mjs')], { cwd: os.tmpdir(), encoding: 'utf8', timeout: 30000 });
+      expect(good.status, good.stderr).toBe(0);
+      expect(good.stderr).toContain('合并单树目录');
+      const match = /共 (\d+) 个源文件/.exec(good.stderr);
+      expect(match, good.stderr).not.toBeNull();
+      expect(Number(match[1])).toBeGreaterThan(0);
+
+      // 在合并单树 src/core/policy 中塞入未来字段读取，无参 CLI 必须抓到并退出码 1。
+      fs.writeFileSync(path.join(root, 'src/core/policy/bad.ts'), 'export const f = (o: Record<string, number>) => o.plannedHoldTicks;\n', 'utf8');
+      const bad = spawnSync(process.execPath, [path.join(root, 'scripts/check_boundaries.mjs')], { cwd: os.tmpdir(), encoding: 'utf8', timeout: 30000 });
+      expect(bad.status).toBe(1);
+      expect(bad.stderr).toContain('plannedHoldTicks');
+
+      // 若目录既无 01–04 子包又无 src/core 文件，无参 CLI 必须非 0 退出而不是打印通过。
+      const emptyDir = makeFixture({ 'scripts/check_boundaries.mjs': fs.readFileSync(BOUNDARY_SCRIPT, 'utf8') });
+      linkJunction(emptyDir);
+      try {
+        const empty = spawnSync(process.execPath, [path.join(emptyDir, 'scripts/check_boundaries.mjs')], { cwd: os.tmpdir(), encoding: 'utf8', timeout: 30000 });
+        expect(empty.status).toBe(1);
+      } finally {
+        try { fs.unlinkSync(path.join(emptyDir, 'node_modules')); } catch {}
+      }
+    } finally {
+      // Windows 下先解除目录联接再交给统一临时目录清理，避免递归删除误触真实 node_modules。
+      try { fs.unlinkSync(path.join(root, 'node_modules')); } catch {}
+    }
+  }, 60000);
 });

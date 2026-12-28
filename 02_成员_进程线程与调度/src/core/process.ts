@@ -8,7 +8,7 @@
  */
 import type {
   ProcessPageTableHandle, ProcessRole, TaskState, WorkloadKind, PCB,
-} from './types';
+} from '../../../01_组长_架构与内核/src/core/types';
 
 export interface ProcessCreateOptions {
   pid: number;
@@ -90,18 +90,21 @@ export class ProcessTable {
   /**
    * 严格按 §3.3 优先级派生进程状态：
    * 任一 RUNNING → RUNNING；否则任一 READY → READY；否则存在 NEW → NEW；
-   * 否则全部 TERMINATED（且无其他状态）→ TERMINATED；其余含阻塞 → BLOCKED。
+   * 否则全部 TERMINATED（且非空）→ TERMINATED；其余含阻塞 → BLOCKED。
+   * 空子状态列表（例如内核过滤掉 worldDriven 世界通道代表 KSE 后无普通子流可统计）保持当前进程状态不变，
+   * 绝不据此误判 TERMINATED 或写入不可逆的 exitTick。
    */
   deriveState(pid: number, childStates: readonly TaskState[], tick: number): TaskState {
     // 先校验进程存在，再按方案 §3.3 固定优先级把全部子执行流状态聚合为单一 PCB 五态状态。
     const pcb = this.require(pid);
+    if (childStates.length === 0) return pcb.state;
     let state: TaskState;
     // 聚合优先级 RUNNING > READY > NEW > BLOCKED > TERMINATED：任一子流在核上运行，进程整体即为 RUNNING。
     if (childStates.includes('RUNNING')) state = 'RUNNING';
     // 无 RUNNING 时看 READY，再其次看 NEW（反映存在刚创建尚未就绪派发的执行流）。
     else if (childStates.includes('READY')) state = 'READY';
     else if (childStates.includes('NEW')) state = 'NEW';
-    // 前三者均不存在且含阻塞流时判 BLOCKED；只有 childStates 全为 TERMINATED（或空集）才会落入 TERMINATED。
+    // 前三者均不存在且含阻塞流时判 BLOCKED；只有非空 childStates 全为 TERMINATED 才会落入 TERMINATED。
     else if (childStates.includes('BLOCKED')) state = 'BLOCKED';
     else state = 'TERMINATED';
     // 防御性兜底：若未来扩展出其他非终止状态导致落入 else 分支，只要存在非 TERMINATED 子状态就强制归为 BLOCKED，绝不误判进程死亡。

@@ -5,9 +5,9 @@
  */
 import { parentPort, workerData, isMainThread } from 'node:worker_threads';
 import { performance } from 'node:perf_hooks';
-import { runExperimentJob, resolveKernelGroup, type ExperimentJobInput } from '../src/world/batch_entry';
-import type { ExperimentRow } from '../src/world/batch_types';
-import { createG5AllocationOverride } from './g5_bridge';
+import { runExperimentJob, resolveKernelGroup, type ExperimentJobInput } from '../../01_组长_架构与内核/src/world/batch_entry';
+import type { ExperimentRow } from '../../01_组长_架构与内核/src/world/batch_types';
+import { createG5AllocationOverride } from '../../03_成员_内存管理与寿命策略/tools/g5_bridge';
 
 // 主线程通过 new Worker(..., { workerData }) 一次性注入的分片输入数据结构。
 export interface BatchWorkerData {

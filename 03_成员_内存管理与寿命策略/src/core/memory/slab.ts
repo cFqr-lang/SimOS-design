@@ -3,7 +3,7 @@
  * 只读 SlabPageInfo 公开字段，绝不引用页对象上不存在的 mappingScope。
  */
 // 类型与常量分离导入：本文件全部为纯函数选页规则，不直接触碰物理池或页表全局状态。
-import type { KernelAllocRequest, LifeClass, PageKind, SlabPageInfo } from '../types';
+import type { KernelAllocRequest, LifeClass, PageKind, SlabPageInfo } from '../../../../01_组长_架构与内核/src/core/types';
 import { PAGE_SIZE, SLOT_SIZES } from './zone';
 
 // 将申请字节数向上归到最小可容纳的槽尺寸档，减少槽内尺寸取整浪费（如 65B 归 128B 档而非 256B）。
@@ -127,6 +127,120 @@ export function pickBestFitPage(candidates: readonly SlabPageInfo[]): SlabPageIn
     if (freeA < freeB || (freeA === freeB && page.pfn < best.pfn)) best = page;
   }
   return best;
+}
+
+/**
+ * GLOBAL 混放模式下可供对比界面直接选择的 Slab 放置算法。
+ *
+ * SITE 是 SimOS 原有的“同调用站点优先”实验组；其余五项是操作系统教材中最常见的
+ * 连续/分区放置思想在 Slab 页候选集上的等价实现。这里先冻结成独立类型，避免
+ * MemoryManager、预设表和界面分别维护一份容易拼错的字符串。
+ */
+export type GlobalSlabMode = 'FF' | 'BF' | 'WF' | 'NF' | 'QF' | 'SITE';
+
+/**
+ * 最坏适应（Worst Fit）选页。
+ *
+ * “剩余空间最大”等价于“本页剩余空槽最多”：每次优先选择 liveSlots 最少、最空的
+ * 兼容 Slab 页，使本次申请后留下的连续空槽尽量多。该策略会故意保留较多半满页，
+ * 因而通常比 Best Fit 更容易消耗物理片；它在这里用于提供可证伪的经典对照，
+ * 而不是被悄悄改成另一种“更省内存”的算法。
+ *
+ * 平局固定取最小 pfn，保证相同输入在不同机器、不同 Set 插入顺序下结果一致。
+ */
+export function pickWorstFitPage(candidates: readonly SlabPageInfo[]): SlabPageInfo | null {
+  let best: SlabPageInfo | null = null;
+  for (const page of candidates) {
+    if (!best) {
+      best = page;
+      continue;
+    }
+    const freeA = page.totalSlots - page.liveSlots;
+    const freeB = best.totalSlots - best.liveSlots;
+    if (freeA > freeB || (freeA === freeB && page.pfn < best.pfn)) best = page;
+  }
+  return best;
+}
+
+/** Next Fit 选页结果同时带回下一次扫描起点，调用方无需重复计算环回规则。 */
+export interface NextFitPickResult {
+  /** 本轮选中的兼容页；整个 PFN 环均无候选时为 null。 */
+  page: SlabPageInfo | null;
+  /**
+   * 下一次扫描起点。选中后位于所选 pfn 的后一格；未选中时保持规范化后的旧游标，
+   * 便于诊断且不让一次失败申请意外跳过大半物理地址空间。
+   */
+  nextCursor: number;
+}
+
+/**
+ * 循环首次适应（Next Fit）选页。
+ *
+ * First Fit 每次都从最低地址重新开始，Next Fit 则从“上次分配位置之后”沿 PFN 环
+ * 向后找第一个可容纳请求的兼容页，到末尾后回绕到 0。它避免反复挤压低地址区域，
+ * 但局部性会随游标移动而变化，因此必须维护游标状态，不能实现成无状态的 First Fit。
+ *
+ * @param candidates 已完成尺寸档、页类别、进程纯度与未满过滤的兼容页
+ * @param cursor 上次分配页的后一格；允许传任意整数并在此规范化为 [0,totalFrames)
+ * @param totalFrames 当前物理页框总数，必须为正整数
+ */
+export function pickNextFitPage(
+  candidates: readonly SlabPageInfo[],
+  cursor: number,
+  totalFrames: number,
+): NextFitPickResult {
+  if (!Number.isInteger(totalFrames) || totalFrames <= 0) {
+    throw new RangeError('Next Fit 的 totalFrames 必须为正整数');
+  }
+  const normalizedCursor = ((Math.trunc(cursor) % totalFrames) + totalFrames) % totalFrames;
+  let best: SlabPageInfo | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+
+  for (const page of candidates) {
+    // PFN 超出当前物理容量的脏数据不是合法候选；正常管理器不会产生它，这里保持纯函数健壮。
+    if (!Number.isInteger(page.pfn) || page.pfn < 0 || page.pfn >= totalFrames) continue;
+    // 环形距离让“游标及其之后”优先、“回绕后的低地址”随后，且完全不依赖 candidates 的迭代顺序。
+    const distance = (page.pfn - normalizedCursor + totalFrames) % totalFrames;
+    if (distance < bestDistance || (distance === bestDistance && best !== null && page.pfn < best.pfn)) {
+      best = page;
+      bestDistance = distance;
+    }
+  }
+
+  if (!best) return { page: null, nextCursor: normalizedCursor };
+  return { page: best, nextCursor: (best.pfn + 1) % totalFrames };
+}
+
+/**
+ * 快速适应（Quick Fit）在当前 Slab 候选集中的选择步骤。
+ *
+ * 传统 Quick Fit 先按常用容量建立多条空闲链，申请时先查精确链，未命中再查更大链。
+ * SimOS 的 globalSlabBySlotSize 已在进入本函数前按 64/128/256/512/1024/2048B
+ * 精确分桶。若在桶内仍取最小 pfn，结果会与 G1_FF 完全相同，无法构成诚实对照；
+ * 因此这里实现教材 Quick Fit 的“空闲链 LIFO 复用”思想：桶维护最近新开或最近
+ * 释放过槽位的页栈，优先复用栈顶仍兼容的页，栈中没有可用页时才退回最小 pfn。
+ * recentPfns 按“旧→新”排列；本函数只读不修改，实际压栈/去重在 MemoryManager
+ * 的统一分配释放原语里完成，避免纯选页函数偷偷修改输入。
+ *
+ * @param candidates 已按尺寸档、页类别、进程纯度与未满条件过滤的兼容页
+ * @param recentPfns 该尺寸桶的最近使用页栈（旧→新），旧/满/不兼容项会被惰性跳过
+ */
+export function pickQuickFitPage(
+  candidates: readonly SlabPageInfo[],
+  recentPfns: readonly number[] = [],
+): SlabPageInfo | null {
+  if (candidates.length === 0) return null;
+  // 用候选 pfn 集合把栈中已满载、被整理回收或属于其它进程的陈旧项安全过滤掉。
+  const eligible = new Set<number>();
+  for (const page of candidates) eligible.add(page.pfn);
+  for (let i = recentPfns.length - 1; i >= 0; i -= 1) {
+    const pfn = recentPfns[i]!;
+    if (!eligible.has(pfn)) continue;
+    // 栈从尾到头就是“最近一次释放/新开”到“更早”的顺序，首个合法项即 Quick Fit 命中。
+    return candidates.find((page) => page.pfn === pfn) ?? null;
+  }
+  // 热页栈为空或全部失效时采用确定性的最小 pfn，保证行为可复现且不误报伪差异。
+  return pickFirstFitPage(candidates);
 }
 
 /** G6 纯站点聚簇独立三步：① 开关开时先同 allocSiteId 最佳适应 → ② 全局兼容页最佳适应 → ③ null（领新片）。 */

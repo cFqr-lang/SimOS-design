@@ -1,4 +1,4 @@
-import type { ZoneConfig, ZoneSummary } from '../core/types';
+import type { ZoneConfig, ZoneSummary } from '../../../01_组长_架构与内核/src/core/types';
 import { el, get2dContext, setText } from './native_api';
 
 // 公共空闲片池 FreePool 固定浅灰，避免被误认为某个寿命区，并与浅色画布形成清晰区分。

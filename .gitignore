@@ -42,6 +42,7 @@ temp/
 .vs/
 .vscode/
 .idea/
+.workbuddy/
 __pycache__/
 *.py[cod]
 Thumbs.db
@@ -53,6 +54,8 @@ Thumbs.db
 !.env.example
 
 # 本地实验输出
+results/
+**/results/
 **/reports/generated/
 **/experiments/output/
 

@@ -1,14 +1,14 @@
 // scripts/check_boundaries.mjs —— 基于 TypeScript AST 语法树检查（设计 v2.5.5 §9.5 权威逻辑）
 // 不受注释、字符串、"https://" 或正则字面量 /[/*]/ 干扰。
 // 导出纯函数 checkBoundaries(rootDir): string[] 供 Vitest 直接单测（绝不在函数内 process.exit）；仅在命令行入口失败时退出。
-// default01Dir 锚定本脚本所在的 01 目录，因此无论 cwd 是仓库根还是 01 目录，默认扫描的都是 01/src/core、01/src/ui、01/src/world。
+// defaultRoot 锚定本脚本所在的仓库根（或合并单树根），因此无论 cwd 在哪里，默认扫描的都是该根下各包 src/core、src/ui、src/world。
 import ts from 'typescript';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// 以脚本自身 URL 定位 01 组长目录作为默认扫描根，保证从仓库根或任意目录调用结果一致。
-const default01Dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// 脚本固定位于根（或合并单树根）的 scripts/ 目录下，上级目录即扫描基准根。
+const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // 递归收集目录下全部 .ts / .tsx 文件路径；目录不存在时返回空集便于按需扫描子目录。
 function walkTs(dir, out = []) {
@@ -28,8 +28,13 @@ const FORBIDDEN_POLICY_IDS = new Set([
   // 同时封禁 §6.5 计划持有期字段名，防止策略层通过参数别名读到未来释放计划
   'plannedHoldTicks',
 ]);
-// 策略层模块导入白名单：只允许同目录相对模块以及类型定义、内核随机源两个指定上级模块。
-const ALLOWED_POLICY_IMPORT = (spec) => spec.startsWith('./') || spec === '../types' || spec === '../prng';
+// 策略层模块导入白名单：允许同目录 ./ 模块（严禁 ./../kernel 之类借 ./ 前缀跳出策略目录），以及指向 01 公共契约 types 与内核随机源 prng 的规范路径（兼容四目录直连的跨包相对 import）。
+const ALLOWED_POLICY_IMPORT = (spec) => {
+  const norm = spec.replace(/\\/g, '/');
+  const rest = norm.slice(2);
+  const sameDirImport = norm.startsWith('./') && rest.length > 0 && !rest.startsWith('/') && !rest.split('/').includes('..');
+  return sameDirImport || spec === '../types' || spec === '../prng' || /(?:^|\/)src\/core\/(?:types|prng)$/.test(norm);
+};
 
 // 只从 AST 确认的注释区间里检测 @ts-ignore / @ts-expect-error，字符串字面量中的同名文本不误伤，正则 /[/*]/ 也不干扰。
 function collectComments(sf, code) {
@@ -56,23 +61,50 @@ function collectComments(sf, code) {
   return comments;
 }
 
-// 纯函数边界检查入口：返回错误描述字符串数组（空数组代表通过），自身绝不调用 process.exit，方便单测断言。
-export function checkBoundaries(rootDir = default01Dir) {
-  const resolvedRoot = path.resolve(rootDir);
-  const errors = [];
-  // 统一把绝对路径转成相对扫描根的路径用于报错展示，跨机器日志可读且稳定。
-  const rel = (f) => path.relative(resolvedRoot, f);
+// 四包镜像目录完整清单（无参调用时逐包扫描合并错误，使拆分布局也能一次覆盖 01–04 全部源码）。
+const allPackageRoots = [
+  '01_组长_架构与内核',
+  '02_成员_进程线程与调度',
+  '03_成员_内存管理与寿命策略',
+  '04_成员_设备世界与可视化',
+]
+  .map((name) => path.resolve(defaultRoot, name))
+  .filter((dir) => fs.existsSync(path.join(dir, 'src')));
+
+// 默认无参扫描的根目录列表：四包拆分布局返回全部工作包目录；合并后的单树（如临时打包目录、Docker /work）下
+// 根目录内不存在 01_..04_ 子包目录，此时必须回退扫描脚本所在的单树 defaultRoot，绝不能因空数组 flatMap 而零文件空转假通过。
+export function defaultScanRoots() {
+  if (allPackageRoots.length > 0) return allPackageRoots;
+  return fs.existsSync(path.join(defaultRoot, 'src/core')) ? [defaultRoot] : [];
+}
+
+// 收集指定单根下参与检查的源文件集合（策略文件与运行时文件的并集去重），供纯函数检查与 CLI 计数共用。
+function collectScanFiles(resolvedRoot) {
   const policyDir = path.resolve(resolvedRoot, 'src/core/policy');
-  // 策略文件集合同时用于 isPolicy 判定与运行时文件合并；统一 path.resolve 成绝对路径防止相对路径格式差异漏判。
   const policyFiles = new Set(walkTs(policyDir).map((f) => path.resolve(f)));
-  // 运行时公平性约束覆盖范围：内核核心、界面层与负载世界模板。
   const runtimeFiles = [
     ...walkTs(path.join(resolvedRoot, 'src/core')),
     ...walkTs(path.join(resolvedRoot, 'src/ui')),
     ...walkTs(path.join(resolvedRoot, 'src/world')), // 负载模板同样严禁 Math.random / Date.now
   ].map((f) => path.resolve(f));
-  // 策略文件本身位于 src/core 下会与 runtimeFiles 重叠，用 Set 合并去重保证每文件只解析一次 AST。
-  const allFiles = new Set([...policyFiles, ...runtimeFiles]);
+  return { policyFiles, allFiles: new Set([...policyFiles, ...runtimeFiles]) };
+}
+
+// 纯函数边界检查入口：返回错误描述字符串数组（空数组代表通过），自身绝不调用 process.exit，方便单测断言。
+// 不传 rootDir 时自动识别四包拆分布局或合并单树布局；显式传入 rootDir 时仅扫描该单根目录（保持夹具单测行为不变）。
+export function checkBoundaries(rootDir) {
+  if (rootDir === undefined) {
+    const roots = defaultScanRoots();
+    if (roots.length === 0) {
+      return [`未找到任何可扫描的工作包或 src/core 目录（脚本锚定目录 ${defaultRoot}），拒绝零文件空转通过`];
+    }
+    return roots.flatMap((pkgRoot) => checkBoundaries(pkgRoot));
+  }
+  const resolvedRoot = path.resolve(rootDir);
+  const errors = [];
+  // 统一把绝对路径转成相对扫描根的路径用于报错展示，跨机器日志可读且稳定。
+  const rel = (f) => path.relative(resolvedRoot, f);
+  const { policyFiles, allFiles } = collectScanFiles(resolvedRoot);
 
   for (const file of allFiles) {
     const code = fs.readFileSync(file, 'utf8');
@@ -139,11 +171,20 @@ export function checkBoundaries(rootDir = default01Dir) {
 // 仅在作为命令行脚本直接运行时读取可选根目录参数并打印结果；被 Vitest 等 import 时只导出纯函数不退出进程。
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isCli) {
-  const targetRoot = process.argv[2] ? path.resolve(process.argv[2]) : default01Dir;
+  const targetRoot = process.argv[2] ? path.resolve(process.argv[2]) : undefined;
   const errs = checkBoundaries(targetRoot);
   if (errs.length) {
     console.error(errs.join('\n'));
     process.exit(1);
   }
-  console.error(`边界与公平性 AST 检查通过（扫描根：${targetRoot}；导入白名单/未来字段/随机源时钟/any/oracle 隔离全部通过）`);
+  const roots = targetRoot !== undefined ? [targetRoot] : defaultScanRoots();
+  const fileCount = roots.reduce((sum, r) => sum + collectScanFiles(path.resolve(r)).allFiles.size, 0);
+  if (fileCount === 0) {
+    console.error('边界检查扫描到 0 个源文件，拒绝空转通过（请检查目录布局与脚本位置）。');
+    process.exit(1);
+  }
+  const scopeLabel = targetRoot !== undefined
+    ? targetRoot
+    : (allPackageRoots.length > 0 ? '01–04 全部工作包目录' : `合并单树目录（${defaultRoot}）`);
+  console.error(`边界与公平性 AST 检查通过（扫描范围：${scopeLabel}，共 ${fileCount} 个源文件；导入白名单/未来字段/随机源时钟/any/oracle 隔离全部通过）`);
 }

@@ -1,11 +1,11 @@
-import { Kernel } from '../core/kernel';
-import { UI_POLICY_GROUP_IDS, getPolicyPreset } from '../core/policy';
-import type { BlockRecord, ZoneConfig } from '../core/types';
+import { Kernel } from '../../../01_组长_架构与内核/src/core/kernel';
+import { UI_POLICY_GROUP_IDS, getPolicyPreset } from '../../../03_成员_内存管理与寿命策略/src/core/policy';
+import type { BlockRecord, ZoneConfig } from '../../../01_组长_架构与内核/src/core/types';
 import { SCENARIO_IDS } from '../world/scenario_types';
 import type { ScenarioId } from '../world/scenario_types';
 import { getScenarioName } from '../world/scenarios';
 import { SITE_S4_FAST, SITE_S4_SLOW, SITE_S6_BIZ } from '../world/templates';
-import type { ContextDebugInfo } from '../core/policy/engine';
+import type { ContextDebugInfo } from '../../../03_成员_内存管理与寿命策略/src/core/policy/engine';
 import {
   BEHAVIOR_TAG_TEXT, LIFE_CLASS_TEXT, REASON_EXPLAIN, STATE_TEXT,
   blockReasonText, buildCsv, el, mustEl, permilleDual, permilleToPercent,
