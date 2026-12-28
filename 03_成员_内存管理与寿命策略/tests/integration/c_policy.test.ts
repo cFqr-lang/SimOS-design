@@ -645,16 +645,25 @@ describe('C 组：策略、画像、解释器与场景契约测试', () => {
 });
 
 describe('策略预设、选区公式、推断公式与场景计划扩展测试', () => {
-  test('11 组预设五开关真值表、poolMode 配对与 UI 列表', () => {
-    expect(POLICY_GROUP_IDS).toHaveLength(11);
+  test('论文 11 组 + 3 个经典放置组的开关真值表、poolMode 配对与 UI 列表', () => {
+    // 原有 11 个论文实验组顺序不变，末尾追加 3 个经典放置算法教学对照。
+    expect(POLICY_GROUP_IDS).toHaveLength(14);
+    expect(POLICY_GROUP_IDS.slice(0, 11)).toEqual([
+      'G1_FF', 'G2_BF', 'G3_FQ', 'G6_SITE_ONLY', 'G4_OURS', 'G5_ORACLE',
+      'A1_NO_PROFILE', 'A2_NO_BEHAV', 'A3_NO_ANCHOR', 'A4_NO_CLUSTER', 'A5_NO_COMPACT',
+    ]);
     expect(POLICY_GROUP_IDS).toContain('G5_ORACLE');
-    expect(UI_POLICY_GROUP_IDS).toHaveLength(10);
+    expect(UI_POLICY_GROUP_IDS).toHaveLength(13);
     expect(UI_POLICY_GROUP_IDS).not.toContain('G5_ORACLE');
+    expect(UI_POLICY_GROUP_IDS.slice(-3)).toEqual(['C1_NF', 'C2_WF', 'C3_QF']);
 
     const expectedSwitches: Record<string, PolicySwitches> = {
       G1_FF: { enable_behavior_trace: false, enable_online_profile: false, enable_anchor_bind: true, enable_context_cluster: false, enable_compaction: false },
       G2_BF: { enable_behavior_trace: false, enable_online_profile: false, enable_anchor_bind: true, enable_context_cluster: false, enable_compaction: false },
       G6_SITE_ONLY: { enable_behavior_trace: false, enable_online_profile: false, enable_anchor_bind: true, enable_context_cluster: true, enable_compaction: true },
+      C1_NF: { enable_behavior_trace: false, enable_online_profile: false, enable_anchor_bind: true, enable_context_cluster: false, enable_compaction: false },
+      C2_WF: { enable_behavior_trace: false, enable_online_profile: false, enable_anchor_bind: true, enable_context_cluster: false, enable_compaction: false },
+      C3_QF: { enable_behavior_trace: false, enable_online_profile: false, enable_anchor_bind: true, enable_context_cluster: false, enable_compaction: false },
     };
     for (const id of POLICY_GROUP_IDS) {
       const p = POLICY_PRESETS[id];
@@ -667,7 +676,8 @@ describe('策略预设、选区公式、推断公式与场景计划扩展测试'
         if (id === 'A5_NO_COMPACT') expected.enable_compaction = false;
       }
       expect(p.switches).toEqual(expected);
-      if (id === 'G1_FF' || id === 'G2_BF' || id === 'G6_SITE_ONLY') {
+      if (id === 'G1_FF' || id === 'G2_BF' || id === 'G6_SITE_ONLY'
+        || id === 'C1_NF' || id === 'C2_WF' || id === 'C3_QF') {
         expect(p.poolMode).toBe('GLOBAL');
         expect(p.usesLifetimeZones).toBe(false);
       } else if (id === 'G3_FQ') {

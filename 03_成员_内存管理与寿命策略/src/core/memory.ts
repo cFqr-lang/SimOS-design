@@ -11,6 +11,15 @@ export { MemoryManager, isBusinessUserBlock } from './memory/manager';
 export type { PoolMode } from './memory/pool';
 // 转发标准页式地址翻译纯函数，方便测试与调试直接按 MMU 公式核对映射。
 export { translateVirtualAddress } from './memory/pagetable';
+// 导出经典页置换离线实验内核：OPT/FIFO/LRU/Clock/LFU/MFU 均返回可复现轨迹与缺页率。
+// 这是独立算法基准，不接入在线策略路由；其中 OPT 的 usesFutureKnowledge 明确标为离线参考。
+export {
+  PAGE_REPLACEMENT_POLICIES, OFFLINE_PAGE_REPLACEMENT_POLICIES,
+  isOfflinePageReplacementPolicy, simulatePageReplacement,
+} from './memory/classic_replacement';
+export type {
+  PageReplacementPolicy, PageReplacementResult, PageReplacementStep,
+} from './memory/classic_replacement';
 // 类型转发与上面值转发分开声明，避免类型在编译后被误当作运行时值导出。
 export type { MemoryRenderSnapshot, MetricsSnapshot } from '../../../01_组长_架构与内核/src/core/types';
 
