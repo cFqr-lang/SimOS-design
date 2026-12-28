@@ -1,0 +1,36 @@
+appId: com.simos.lab
+productName: SimOS
+afterPack: afterPack.cjs
+asar: true
+directories:
+  output: release
+extraMetadata:
+  name: simos
+  version: 2.5.5
+  private: true
+  main: electron/main.cjs
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+win:
+  target:
+    - target: portable
+      arch: [x64]
+    - target: nsis
+      arch: [x64]
+portable:
+  artifactName: ${productName}-Portable-${version}.${ext}
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  artifactName: ${productName}-Setup-${version}.${ext}
+mac:
+  identity: null
+  target:
+    - target: dmg
+      arch: [arm64, x64]
+    - target: zip
+      arch: [arm64, x64]
+  category: public.app-category.developer-tools
+  artifactName: ${productName}-${version}-${arch}.${ext}

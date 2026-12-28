@@ -1,0 +1,8 @@
+# 01_组长_架构与内核 局部 Docker 忽略规则
+node_modules/
+dist/
+results/
+release/
+reports/generated/
+__pycache__/
+*.log

@@ -29,11 +29,12 @@ export function randomInt(state: number, min: number, max: number): { state: num
   return { state: result.state, value };
 }
 
-export function mixLogicalSeed(rootSeed: number, logicalOrdinal: number): number {
-  // 逻辑序号参与种子派生，不使用运行期 PID/KSE ID，保证策略间同源。
-  let value = (rootSeed ^ Math.imul(logicalOrdinal + 1, 0x9E3779B9)) >>> 0;
-  value = Math.imul(value ^ (value >>> 16), 0x85EBCA6B) >>> 0;
-  value = Math.imul(value ^ (value >>> 13), 0xC2B2AE35) >>> 0;
+export function mixLogicalSeed(rootSeed: number, arrivalSeq: number, spawnOrdinalWithinTask = 0): number {
+  // 使用 v2.5.5 的三输入整数混合。公开的运行期 KSE ID 不参与派生。
+  let value = (rootSeed ^ 0x9E3779B9) >>> 0;
+  value = Math.imul(value ^ arrivalSeq, 0x85EBCA6B) >>> 0;
+  value ^= value >>> 13;
+  value = Math.imul(value ^ spawnOrdinalWithinTask, 0xC2B2AE35) >>> 0;
   return (value ^ (value >>> 16)) >>> 0;
 }
 

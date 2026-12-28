@@ -1,0 +1,757 @@
+import { Kernel } from '../core/kernel';
+import type { MetricsSnapshot } from '../core/types';
+import { UI_POLICY_GROUP_IDS, getPolicyPreset } from '../core/policy';
+import { SCENARIO_IDS } from '../world/scenario_types';
+import type { ScenarioId } from '../world/scenario_types';
+import { buildScenarioPlan, getScenarioName } from '../world/scenarios';
+import { drawTimeChart } from './charts';
+import type { SeriesSpec } from './charts';
+import { drawMatrix } from './matrixCanvas';
+import {
+  buildCsv, el, mustEl, saveTextContent, setText, showGlobalToast,
+} from './native_api';
+import type { SaveOutcome } from './native_api';
+
+// 单个时间序列采样点结构：记录同一 tick 下左右两侧用于四张曲线图的核心指标原始数值
+interface CompareSample {
+  tick: number;
+  leftFree: number;
+  rightFree: number;
+  leftRetained: number;
+  rightRetained: number;
+  leftAdmission: number;
+  rightAdmission: number;
+  leftOom: number;
+  rightOom: number;
+  leftCompleted: number;
+  rightCompleted: number;
+  leftSlab: number;
+  rightSlab: number;
+}
+
+// 对比表指标行定义结构：声明行键名、中文标签、取值函数、显示格式函数与可选的差值格式函数
+interface MetricRowDef {
+  key: string;
+  label: string;
+  value: (m: MetricsSnapshot, free: number) => number;
+  format: (v: number) => string;
+  formatDiff?: (d: number) => string;
+}
+
+// 左右策略在曲线与图例中的固定配色（左琥珀橙、右天蓝）以及默认时长、采样间隔与最大样本点数常量
+const LEFT_COLOR = '#F59E0B';
+const RIGHT_COLOR = '#38BDF8';
+const DURATION_TICKS = 20000;
+const SAMPLE_STEP = 25;
+const MAX_SAMPLES = 1000;
+
+// 对比表 12 行指标定义：每行声明取值函数、左/右显示格式化函数以及差值（右-左）格式化函数
+const METRIC_ROWS: readonly MetricRowDef[] = [
+  { key: 'freePoolFrames', label: 'FreePool 剩余片', value: (m, free) => free || m.freePoolFrames, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'admissionRatePermille', label: '准入率（admissionRatePermille）', value: (m) => m.admissionRatePermille, format: (v) => `${(v / 10).toFixed(1)}% (${Math.round(v)}‰)`, formatDiff: (d) => `${d >= 0 ? '+' : ''}${(d / 10).toFixed(2)} 个百分点` },
+  { key: 'blocksFreedCount', label: '正常释放块数（blocksFreedCount）', value: (m) => m.blocksFreedCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'completedTaskCount', label: '完成任务数 / 完成批次', value: (m) => m.completedTaskCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'retainedPagePermille', label: '半满滞留页比例（retainedPagePermille）', value: (m) => m.retainedPagePermille, format: (v) => `${(v / 10).toFixed(1)}% (${Math.round(v)}‰)`, formatDiff: (d) => `${d >= 0 ? '+' : ''}${(d / 10).toFixed(2)} 个百分点` },
+  { key: 'meanStrandedBytes', label: '平均滞留字节（meanStrandedBytes）', value: (m) => m.meanStrandedBytes, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(Math.round(d)) },
+  { key: 'oomRejectCount', label: '累计 OOM 拒绝（oomRejectCount）', value: (m) => m.oomRejectCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'slabPagesRecycled', label: 'Slab 整片归还次数（slabPagesRecycled）', value: (m) => m.slabPagesRecycled, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'contextSwitchCount', label: '内核切换次数（contextSwitchCount）', value: (m) => m.contextSwitchCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'ultSwitchCount', label: '用户态切换次数（ultSwitchCount）', value: (m) => m.ultSwitchCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'compactCpuTicksSpent', label: '整理 CPU 成本（compactCpuTicksSpent）', value: (m) => m.compactCpuTicksSpent, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'initialStarveCount', label: '初始饥饿次数（initialStarveCount）', value: (m) => m.initialStarveCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+];
+
+// 带符号整数格式化：先四舍五入消除浮点尾差，正数补 + 号，负数与 0 直接转字符串
+function signedInt(v: number): string {
+  const n = Math.round(v);
+  return n > 0 ? `+${n}` : String(n);
+}
+
+// 生成策略下拉框的选项 HTML：value 为完整策略组编号，显示短标签与编号，title 悬浮显示完整名称
+function policyOptionsHtml(): string {
+  return UI_POLICY_GROUP_IDS.map((id) => {
+    const p = getPolicyPreset(id);
+    // 下拉项 value 用完整策略组编号，可见文本为“短标签 · 编号”，悬浮 title 显示完整名称
+    return `<option value="${p.groupId}" title="${p.label}">${p.shortLabel} · ${p.groupId}</option>`;
+  }).join('');
+}
+
+// 生成场景下拉框显示文字：剥掉名称开头重复的编号与前导冒号空格后，拼成“编号 名称”格式
+function scenarioLabel(id: ScenarioId): string {
+  const raw = getScenarioName(id);
+  const rest = raw.startsWith(id) ? raw.slice(id.length).replace(/^[：:\s]+/, '') : raw;
+  return `${id} ${rest || raw}`;
+}
+
+// 视图三静态骨架模板：策略/场景/种子工具栏、左右小物理页矩阵卡、四张时序对比图卡片与客观指标实时对比表
+// 模板内的插值仅生成固定的策略选项与场景选项，表格主体行由构造函数调用 buildTableSkeleton 动态创建
+export const VIEW3_HTML = `
+  <div class="v3-toolbar panel">
+    <label class="cfg-item">左策略
+      <select id="view3-left-policy" data-testid="view3-left-policy" aria-label="左侧对比策略">${policyOptionsHtml()}</select>
+    </label>
+    <label class="cfg-item">右策略
+      <select id="view3-right-policy" data-testid="view3-right-policy" aria-label="右侧对比策略">${policyOptionsHtml()}</select>
+    </label>
+    <button id="btn-swap" data-testid="btn-swap">⇄ 互换左右</button>
+    <label class="cfg-item">场景
+      <select id="view3-scenario" data-testid="view3-scenario" aria-label="视图三对比场景">
+        ${SCENARIO_IDS.map((id) => `<option value="${id}">${scenarioLabel(id)}</option>`).join('')}
+      </select>
+    </label>
+    <label class="cfg-item">种子
+      <input id="view3-seed" data-testid="view3-seed" type="number" min="0" step="1" value="42" aria-label="视图三随机种子" />
+    </label>
+    <button id="btn-v3-reset" data-testid="btn-v3-reset" class="primary">加载并复位</button>
+    <button id="btn-v3-run" data-testid="btn-v3-run">⏸ 暂停对比</button>
+    <button id="btn-v3-step" data-testid="btn-v3-step">单步 100 tick</button>
+    <span class="clock-chip" id="v3-progress">tick <strong id="v3-tick">0</strong> / ${DURATION_TICKS}</span>
+  </div>
+
+  <div class="view-scroll">
+    <div class="v3-matrices-grid">
+      <section class="panel v3-matrix-card" id="v3-left-card">
+        <div class="v3-mini-wrap">
+          <canvas id="v3-left-matrix" data-testid="v3-left-matrix" width="152" height="152" style="width:152px;height:152px"></canvas>
+        </div>
+        <div class="v3-mini-info">
+          <div class="v3-mini-title" id="v3-left-title">左侧 G1_FF</div>
+          <div class="v3-mini-sub" id="v3-left-sub">—</div>
+          <div class="card-footnote" style="padding:4px 0">与右侧加载完全相同的 ScenarioPlan 外部到达计划并严格同步整数 tick。G1/G2/G6 全局混放占用统一灰蓝（zoneIndex=254 / owner=-2），绝不染成寿命区绿页。</div>
+        </div>
+      </section>
+      <section class="panel v3-matrix-card" id="v3-right-card">
+        <div class="v3-mini-wrap">
+          <canvas id="v3-right-matrix" data-testid="v3-right-matrix" width="152" height="152" style="width:152px;height:152px"></canvas>
+        </div>
+        <div class="v3-mini-info">
+          <div class="v3-mini-title" id="v3-right-title">右侧 G4_OURS</div>
+          <div class="v3-mini-sub" id="v3-right-sub">—</div>
+          <div class="card-footnote" style="padding:4px 0">G4/G3/A* 分区策略按 zoneConfigs 调色板染色：快区橙 #FF6B4A、普通区绿 #10B981、慢区蓝 #3B82F6，格内亮度随槽占用率变化，深灰 #1E293B 为 FreePool。</div>
+        </div>
+      </section>
+    </div>
+
+    <div class="v3-charts-grid">
+      <section class="panel chart-card">
+        <div class="panel-header compact"><h2>① 公共空闲片池剩余片数曲线（FreePool 水位）</h2><span class="muted" style="font-size:11px">单位：片（0~4096）</span></div>
+        <div id="v3-legend-1" class="chart-legend"></div>
+        <div class="chart-canvas-wrap"><canvas id="v3-chart-1" data-testid="v3-chart-1"></canvas></div>
+      </section>
+      <section class="panel chart-card">
+        <div class="panel-header compact"><h2>② 半满滞留页比例 与 累计准入成功率</h2><span class="muted" style="font-size:11px">实线=准入率 · 虚线=半满率（配对防“少干活显得干净”）</span></div>
+        <div id="v3-legend-2" class="chart-legend"></div>
+        <div class="chart-canvas-wrap"><canvas id="v3-chart-2" data-testid="v3-chart-2"></canvas></div>
+      </section>
+      <section class="panel chart-card">
+        <div class="panel-header compact"><h2>③ 累计 OOM 拒绝次数 与 完成任务批次完成数</h2><span class="muted" style="font-size:11px">双纵轴：左 OOM 次数 / 右完成数</span></div>
+        <div id="v3-legend-3" class="chart-legend"></div>
+        <div class="chart-canvas-wrap"><canvas id="v3-chart-3" data-testid="v3-chart-3"></canvas></div>
+      </section>
+      <section class="panel chart-card">
+        <div class="panel-header compact"><h2>④ 累计 Slab 整片归还次数（周转率）</h2><span class="muted" style="font-size:11px">slabPagesRecycled · 单位：次</span></div>
+        <div id="v3-legend-4" class="chart-legend"></div>
+        <div class="chart-canvas-wrap"><canvas id="v3-chart-4" data-testid="v3-chart-4"></canvas></div>
+      </section>
+    </div>
+
+    <section class="panel v3-table-card">
+      <div class="panel-header compact">
+        <h2>客观指标实时对比表</h2>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span id="v3-export-status" class="muted" style="font-size:11px">CSV 含配置摘要与全部历史采样序列（UTF-8 BOM）</span>
+          <button id="btn-export-csv" data-testid="btn-export-csv" class="primary">导出实验 CSV</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="v3-compare-table" data-testid="v3-compare-table">
+          <thead>
+            <tr>
+              <th>指标</th>
+              <th id="v3-th-left">左侧</th>
+              <th id="v3-th-right">右侧</th>
+              <th>差值（右-左）</th>
+              <th>相对变化 %</th>
+            </tr>
+          </thead>
+          <tbody id="v3-table-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+`;
+
+export class CompareView {
+  leftKernel!: Kernel;
+  rightKernel!: Kernel;
+  // 当前对比场景编号（默认 S2）、随机种子（默认 42）与本次计划允许运行的总 tick 时长
+  private scenarioId: ScenarioId = 'S2';
+  private seed = 42;
+  private durationTicks = DURATION_TICKS;
+  // 自动对比运行开关与帧步进时间欠账累加器（单位：折算后的 tick）
+  private v3Running = true;
+  private tickDebt = 0;
+  // 历史时间序列采样数组与上次采样所在 tick（初始取极小负数保证 t=0 采样必被记录）
+  private samples: CompareSample[] = [];
+  private lastSampleTick = -10000;
+  // 帧计数器与上次刷新指标面板、图表的时间戳（初始负值确保首帧立即刷新一次）
+  private frameNo = 0;
+  private lastUiTs = -10000;
+  private lastChartTs = -10000;
+  // 缓存对比表每行的四个数据单元格引用与图例数值文本节点引用，避免每次刷新重复查询 DOM
+  private tableRowNodes = new Map<string, { left: HTMLElement; right: HTMLElement; diff: HTMLElement; rel: HTMLElement }>();
+  private legendNodes = new Map<string, { value: HTMLElement; base: string }>();
+
+  constructor(readonly root: HTMLElement) {
+    // 注入模板并设定默认对比组合：左 G1_FF（首次适应全局混放）对右 G4_OURS（寿命感知），场景 S2
+    root.innerHTML = VIEW3_HTML;
+    mustEl<HTMLSelectElement>('view3-left-policy').value = 'G1_FF';
+    mustEl<HTMLSelectElement>('view3-right-policy').value = 'G4_OURS';
+    mustEl<HTMLSelectElement>('view3-scenario').value = 'S2';
+    // 依次构建指标表骨架、绑定工具栏交互事件，并立即装载默认对比双实例（initial=true 标记首次装载）
+    this.buildTableSkeleton();
+    this.bindEvents();
+    this.reloadCompare(true);
+  }
+
+  // 按 METRIC_ROWS 一次性创建对比表的 12 行骨架，缓存四个数据单元格节点以便后续只改文本不重排 DOM
+  private buildTableSkeleton(): void {
+    const tbody = mustEl('v3-table-body');
+    for (const def of METRIC_ROWS) {
+      const tr = el('tr');
+      tr.id = `v3-row-${def.key}`;
+      tr.dataset.metricKey = def.key;
+      tr.appendChild(el('td', '', def.label));
+      const left = el('td', 'mono');
+      const right = el('td', 'mono');
+      const diff = el('td', 'mono');
+      const rel = el('td', 'mono');
+      // 为左值、右值、差值、相对变化四个单元格分配规则 id，挂入行尾并登记到节点缓存 Map
+      left.id = `v3-${def.key}-left`;
+      right.id = `v3-${def.key}-right`;
+      diff.id = `v3-${def.key}-diff`;
+      rel.id = `v3-${def.key}-rel`;
+      tr.append(left, right, diff, rel);
+      tbody.appendChild(tr);
+      this.tableRowNodes.set(def.key, { left, right, diff, rel });
+    }
+  }
+
+  private bindEvents(): void {
+    // 左策略或右策略下拉框发生变更：立即按新策略组合重新加载同场景同种子的双实例
+    const policyIds = ['view3-left-policy', 'view3-right-policy'];
+    for (const id of policyIds) {
+      mustEl<HTMLSelectElement>(id).addEventListener('change', () => this.reloadCompare());
+    }
+    // 场景下拉框变更：按新场景重新生成外部到达计划 ScenarioPlan 并复位双实例
+    mustEl<HTMLSelectElement>('view3-scenario').addEventListener('change', () => {
+      this.reloadCompare();
+    });
+    // 随机种子输入框变更（失焦或回车确认）：按新种子重新生成计划并复位双实例
+    mustEl<HTMLInputElement>('view3-seed').addEventListener('change', () => {
+      this.reloadCompare();
+    });
+    // 点击“互换左右”：交换左右策略下拉框的值后重新加载同一 ScenarioPlan，并弹出互换结果提示
+    mustEl<HTMLButtonElement>('btn-swap').addEventListener('click', () => {
+      const l = mustEl<HTMLSelectElement>('view3-left-policy');
+      const r = mustEl<HTMLSelectElement>('view3-right-policy');
+      const tmp = l.value;
+      l.value = r.value;
+      r.value = tmp;
+      this.reloadCompare();
+      showGlobalToast(`已互换左右策略并重新加载同一 ScenarioPlan：左 ${l.value} / 右 ${r.value}`, 'info');
+    });
+    // 点击“加载并复位”：按当前工具栏配置重置双实例并清空历史采样曲线
+    mustEl<HTMLButtonElement>('btn-v3-reset').addEventListener('click', () => {
+      this.reloadCompare();
+      showGlobalToast('双实例已按相同 ScenarioPlan 复位加载', 'success');
+    });
+    // 点击运行/暂停按钮：若已跑到终点且处于暂停态则重新加载从头运行；否则仅翻转运行/暂停开关
+    mustEl<HTMLButtonElement>('btn-v3-run').addEventListener('click', () => {
+      if (this.leftKernel.tick >= this.durationTicks && !this.v3Running) {
+        this.reloadCompare();
+        return;
+      }
+      this.v3Running = !this.v3Running;
+      this.updateRunButton();
+    });
+    // 点击“单步 100 tick”：左右同步推进 100 tick 并强制记录采样，随后立即刷新全部面板与四张曲线图
+    mustEl<HTMLButtonElement>('btn-v3-step').addEventListener('click', () => {
+      this.stepBoth(100, true);
+      this.refreshAllPanels(true);
+    });
+    // 点击“导出实验 CSV”：异步执行导出并显示结果反馈；若 Promise 拒绝则更新状态栏并弹警告 Toast
+    mustEl<HTMLButtonElement>('btn-export-csv').addEventListener('click', () => {
+      void this.exportCompareCsv().then((res) => this.showExportFeedback(res)).catch((err) => {
+        const msg = `导出失败：${err instanceof Error ? err.message : String(err)}`;
+        setText(mustEl('v3-export-status'), msg);
+        showGlobalToast(msg, 'warning');
+      });
+    });
+  }
+
+  // 同步运行按钮文案（运行中 / 暂停中 / 已到终点可重新运行）、active 高亮类与 data-running 属性
+  private updateRunButton(): void {
+    const btn = mustEl<HTMLButtonElement>('btn-v3-run');
+    setText(btn, this.v3Running ? '⏸ 暂停对比' : (this.leftKernel.tick >= this.durationTicks ? '↻ 重新运行对比' : '▶ 运行对比'));
+    btn.classList.toggle('active', this.v3Running);
+    btn.dataset.running = this.v3Running ? 'true' : 'false';
+  }
+
+  // 重新加载左右对比：读取并收敛工具栏参数，构建唯一 ScenarioPlan 供左右两个内核共享，清空历史并回到 t=0
+  reloadCompare(initial = false): void {
+    // 策略下拉框为空时回退默认 G1_FF / G4_OURS；场景编号不在合法集合内时回退 S2
+    const leftPolicy = mustEl<HTMLSelectElement>('view3-left-policy').value || 'G1_FF';
+    const rightPolicy = mustEl<HTMLSelectElement>('view3-right-policy').value || 'G4_OURS';
+    const sidRaw = mustEl<HTMLSelectElement>('view3-scenario').value as ScenarioId;
+    const scenarioId: ScenarioId = SCENARIO_IDS.includes(sidRaw) ? sidRaw : 'S2';
+    // 解析种子为非负整数：非法输入（NaN 或负数）回退默认 42，并把校验后的值回写到种子输入框
+    const seedVal = Number.parseInt(mustEl<HTMLInputElement>('view3-seed').value, 10);
+    const seed = Number.isFinite(seedVal) && seedVal >= 0 ? seedVal : 42;
+    mustEl<HTMLInputElement>('view3-seed').value = String(seed);
+    mustEl<HTMLSelectElement>('view3-scenario').value = scenarioId;
+    // 把校验后的场景与种子保存到实例字段，后续导出 CSV 配置摘要与文件名时直接使用
+    this.scenarioId = scenarioId;
+    this.seed = seed;
+
+    // 固定 8 核、RR 调度、开启后台守护，保证左右唯一变量是策略组；对比总时长取自该场景的 ScenarioPlan
+    const cpuCount = 8;
+    const plan = buildScenarioPlan(scenarioId, seed);
+    this.durationTicks = plan.durationTicks || DURATION_TICKS;
+    // 左右两个 Kernel 实例仅在 policyGroup 上不同，种子、核数、调度器与后台守护开关完全一致
+    this.leftKernel = new Kernel({
+      rootSeed: seed,
+      cpuCount,
+      schedulerAlgorithm: 'RR',
+      policyGroup: leftPolicy,
+      backgroundDaemons: true,
+    });
+    this.rightKernel = new Kernel({
+      rootSeed: seed,
+      cpuCount,
+      schedulerAlgorithm: 'RR',
+      policyGroup: rightPolicy,
+      backgroundDaemons: true,
+    });
+    // 将同一份 ScenarioPlan 外部到达计划分别装载进左右内核，严格保证两边接收的负载输入一致
+    this.leftKernel.loadScenarioPlan(plan);
+    this.rightKernel.loadScenarioPlan(plan);
+
+    // 复位运行标志、步进欠账与历史样本数组，立即记录 t=0 初始样本并重建图例、刷新全部面板
+    this.v3Running = true;
+    this.tickDebt = 0;
+    this.samples = [];
+    this.lastSampleTick = 0;
+    this.recordSample(true);
+    this.updateRunButton();
+    this.buildChartLegends();
+    this.refreshAllPanels(true);
+    void initial;
+  }
+
+  // 左右双内核同步步进 n tick（取非负整数），步进后严格校验两边 tick 相等，失同步立即抛错暴露问题
+  private stepBoth(n: number, forceSample = false): void {
+    const safeN = Math.max(0, Math.floor(n));
+    // 仅在步数大于 0 时才分别调用左右内核的 step，保证两边每次推进的整数 tick 数完全相同
+    if (safeN > 0) {
+      this.leftKernel.step(safeN);
+      this.rightKernel.step(safeN);
+    }
+    // 同步性硬校验：一旦出现左右 tick 不一致立即抛出异常，防止后续曲线与表格误读
+    if (this.leftKernel.tick !== this.rightKernel.tick) {
+      throw new Error(`双实例 tick 失同步：left=${this.leftKernel.tick}, right=${this.rightKernel.tick}`);
+    }
+    // 步进结束后按采样间隔规则（或强制标志）记录一个时间序列采样点
+    this.recordSample(forceSample);
+  }
+
+  // 记录一条时间序列采样：非强制模式距上次采样不足 SAMPLE_STEP(25) tick 时跳过，避免样本过密
+  private recordSample(force: boolean): void {
+    const tick = this.leftKernel.tick;
+    if (!force && tick - this.lastSampleTick < SAMPLE_STEP) return;
+    // 同时读取左右指标快照与底层内存账本中的实时 FreePool 剩余片数
+    const lm = this.leftKernel.getMetricsSnapshot();
+    const rm = this.rightKernel.getMetricsSnapshot();
+    // 把当前 tick 与左右两侧的 FreePool、半满率、准入率、OOM、完成批次、Slab 归还打包压入样本数组
+    this.samples.push({
+      tick,
+      leftFree: this.leftKernel.memory.getFreePoolFrames(),
+      rightFree: this.rightKernel.memory.getFreePoolFrames(),
+      leftRetained: lm.retainedPagePermille,
+      rightRetained: rm.retainedPagePermille,
+      leftAdmission: lm.admissionRatePermille,
+      rightAdmission: rm.admissionRatePermille,
+      leftOom: lm.oomRejectCount,
+      rightOom: rm.oomRejectCount,
+      leftCompleted: lm.completedTaskCount,
+      rightCompleted: rm.completedTaskCount,
+      leftSlab: lm.slabPagesRecycled,
+      rightSlab: rm.slabPagesRecycled,
+    });
+    this.lastSampleTick = tick;
+    // 样本总数超过 MAX_SAMPLES(1000) 时从头部剔除最旧样本，限制长时间运行的内存占用
+    if (this.samples.length > MAX_SAMPLES) {
+      this.samples.splice(0, this.samples.length - MAX_SAMPLES);
+    }
+  }
+
+  // 重建四张图的图例项与对比表左右表头：清空旧图例节点，按当前左右策略名生成带色线的图例小项
+  private buildChartLegends(): void {
+    this.legendNodes.clear();
+    const lp = getPolicyPreset(this.leftKernel.getConfig().policyGroup);
+    const rp = getPolicyPreset(this.rightKernel.getConfig().policyGroup);
+    const leftName = `左 ${lp.groupId}`;
+    const rightName = `右 ${rp.groupId}`;
+
+    // 内部辅助函数：在指定图例容器中追加“色线示例（实线或虚线）+ 数值文本”结构并缓存数值节点
+    const addItem = (hostId: string, key: string, color: string, dashed: boolean, base: string): void => {
+      const host = mustEl(hostId);
+      const chip = el('span', 'legend-chip');
+      const line = el('span', `legend-line${dashed ? ' dashed' : ''}`);
+      line.style.color = color;
+      const value = el('span', '', base);
+      chip.append(line, value);
+      host.appendChild(chip);
+      this.legendNodes.set(key, { value, base });
+    };
+
+    for (const id of ['v3-legend-1', 'v3-legend-2', 'v3-legend-3', 'v3-legend-4']) {
+      mustEl(id).replaceChildren();
+    }
+    // 图 1 图例（左右 FreePool 实线）与图 2 图例（左右准入实线 + 左右半满虚线）
+    addItem('v3-legend-1', 'c1-l', LEFT_COLOR, false, `${leftName} FreePool`);
+    addItem('v3-legend-1', 'c1-r', RIGHT_COLOR, false, `${rightName} FreePool`);
+
+    addItem('v3-legend-2', 'c2-la', LEFT_COLOR, false, `${leftName} 准入`);
+    addItem('v3-legend-2', 'c2-ra', RIGHT_COLOR, false, `${rightName} 准入`);
+    addItem('v3-legend-2', 'c2-lr', LEFT_COLOR, true, '左半满(虚线)');
+    addItem('v3-legend-2', 'c2-rr', RIGHT_COLOR, true, '右半满(虚线)');
+
+    // 图 3 图例（OOM 用左右策略色，完成批次用紫/绿区分右轴序列）与图 4 图例（左右 Slab 归还）
+    addItem('v3-legend-3', 'c3-lo', LEFT_COLOR, false, `${leftName} OOM`);
+    addItem('v3-legend-3', 'c3-ro', RIGHT_COLOR, false, `${rightName} OOM`);
+    addItem('v3-legend-3', 'c3-lc', '#C084FC', false, '左完成批次');
+    addItem('v3-legend-3', 'c3-rc', '#34D399', false, '右完成批次');
+
+    addItem('v3-legend-4', 'c4-l', LEFT_COLOR, false, `${leftName} Slab 归还`);
+    addItem('v3-legend-4', 'c4-r', RIGHT_COLOR, false, `${rightName} Slab 归还`);
+
+    // 同步刷新对比表表头文本为“左侧/右侧 + 策略短标签 + 策略组编号”
+    const leftPreset = getPolicyPreset(this.leftKernel.getConfig().policyGroup);
+    const rightPreset = getPolicyPreset(this.rightKernel.getConfig().policyGroup);
+    setText(mustEl('v3-th-left'), `左侧 ${leftPreset.shortLabel} (${leftPreset.groupId})`);
+    setText(mustEl('v3-th-right'), `右侧 ${rightPreset.shortLabel} (${rightPreset.groupId})`);
+  }
+
+  // 刷新四张图图例条目末尾的实时数值（保留原有 base 文字前缀，只更新冒号后的瞬时值）
+  private refreshLegendsCurrentValues(): void {
+    const mL = this.leftKernel.getMetricsSnapshot();
+    const mR = this.rightKernel.getMetricsSnapshot();
+    const fL = this.leftKernel.memory.getFreePoolFrames();
+    const fR = this.rightKernel.memory.getFreePoolFrames();
+    // 内部小工具：按图例 key 找到缓存节点，把 base 前缀与新后缀拼在一起写入文本
+    const setL = (key: string, suffix: string): void => {
+      const item = this.legendNodes.get(key);
+      if (item) setText(item.value, `${item.base}: ${suffix}`);
+    };
+    // 依次刷新 12 个图例项的实时数值后缀：图 1 FreePool、图 2 准入/半满百分比、图 3 OOM/完成数、图 4 Slab 归还
+    setL('c1-l', `${fL} 片`);
+    setL('c1-r', `${fR} 片`);
+    setL('c2-la', `${(mL.admissionRatePermille / 10).toFixed(1)}%`);
+    setL('c2-ra', `${(mR.admissionRatePermille / 10).toFixed(1)}%`);
+    setL('c2-lr', `${(mL.retainedPagePermille / 10).toFixed(1)}%`);
+    setL('c2-rr', `${(mR.retainedPagePermille / 10).toFixed(1)}%`);
+    setL('c3-lo', `${mL.oomRejectCount}`);
+    setL('c3-ro', `${mR.oomRejectCount}`);
+    setL('c3-lc', `${mL.completedTaskCount}`);
+    setL('c3-rc', `${mR.completedTaskCount}`);
+    setL('c4-l', `${mL.slabPagesRecycled}`);
+    setL('c4-r', `${mR.slabPagesRecycled}`);
+  }
+
+  // 刷新左右小矩阵卡片信息、两张物理页小矩阵、进度条提示、对比表与图例数值，可选一并重绘四张曲线图
+  private refreshAllPanels(drawChartsToo: boolean): void {
+    // 读取左右内核完整快照与对应策略预设对象，并取内存快照中的 FreePool 剩余片数用于副文本显示
+    const leftSnap = this.leftKernel.snapshot();
+    const rightSnap = this.rightKernel.snapshot();
+    const lp = getPolicyPreset(leftSnap.config.policyGroup);
+    const rp = getPolicyPreset(rightSnap.config.policyGroup);
+    const freeL = leftSnap.memory.freePoolFrames;
+    const freeR = rightSnap.memory.freePoolFrames;
+
+    // 更新左右卡片主标题为“左侧/右侧 + 策略短标签 + 策略完整名称”
+    setText(mustEl('v3-left-title'), `左侧：${lp.shortLabel} · ${lp.label}`);
+    setText(mustEl('v3-right-title'), `右侧：${rp.shortLabel} · ${rp.label}`);
+    setText(mustEl('v3-left-sub'), `策略组 ${leftSnap.config.policyGroup} · 模式 ${leftSnap.memory.layoutMode}\ntick = ${leftSnap.tick} · FreePool = ${freeL} / ${leftSnap.memory.zoneIndex.length} 片 · 占用 = ${leftSnap.memory.zoneIndex.length - freeL} 片`);
+    // 左右副文本含显式换行符，设置 pre-line 使其按两行排版显示策略模式、tick 与 FreePool 剩余/占用情况
+    mustEl('v3-left-sub').style.whiteSpace = 'pre-line';
+    setText(mustEl('v3-right-sub'), `策略组 ${rightSnap.config.policyGroup} · 模式 ${rightSnap.memory.layoutMode}\ntick = ${rightSnap.tick} · FreePool = ${freeR} / ${rightSnap.memory.zoneIndex.length} 片 · 占用 = ${rightSnap.memory.zoneIndex.length - freeR} 片`);
+    mustEl('v3-right-sub').style.whiteSpace = 'pre-line';
+    // 把当前左右策略组编号写到卡片 dataset 中，方便自动化测试确认两侧加载的策略无误
+    mustEl('v3-left-card').dataset.policy = leftSnap.config.policyGroup;
+    mustEl('v3-right-card').dataset.policy = rightSnap.config.policyGroup;
+
+    // 固定 scale=1、pan=0、ts=0 绘制左右两张小矩阵：关闭缩放平移与动效偏移，保证两边视图严格同尺度对比
+    drawMatrix(mustEl<HTMLCanvasElement>('v3-left-matrix'), {
+      snap: leftSnap.memory,
+      zones: leftSnap.zoneConfigs,
+      totalFrames: leftSnap.memory.zoneIndex.length,
+      scale: 1,
+      panX: 0,
+      panY: 0,
+      ts: 0,
+      showFlags: true,
+    });
+    drawMatrix(mustEl<HTMLCanvasElement>('v3-right-matrix'), {
+      snap: rightSnap.memory,
+      zones: rightSnap.zoneConfigs,
+      totalFrames: rightSnap.memory.zoneIndex.length,
+      scale: 1,
+      panX: 0,
+      panY: 0,
+      ts: 0,
+      showFlags: true,
+    });
+
+    // 更新 tick 数字、进度组件的悬浮提示 title 以及 dataset.tick / dataset.synced 同步状态标记
+    setText(mustEl('v3-tick'), String(this.leftKernel.tick));
+    const progressText = this.leftKernel.tick >= this.durationTicks && !this.v3Running
+      ? `tick ${this.leftKernel.tick} / ${this.durationTicks}（已到达目标时长，自动暂停；可单步或点重新运行）`
+      : `tick ${this.leftKernel.tick} / ${this.durationTicks} · 左右同步=${this.leftKernel.tick === this.rightKernel.tick ? '是' : '否'}`;
+    mustEl('v3-progress').title = progressText;
+    mustEl('v3-progress').dataset.tick = String(this.leftKernel.tick);
+    mustEl('v3-progress').dataset.synced = this.leftKernel.tick === this.rightKernel.tick ? 'true' : 'false';
+
+    // 刷新对比表数值与图例当前值；仅在显式要求 drawChartsToo 时重绘四张曲线图以节省绘制开销
+    this.updateTableCells();
+    this.refreshLegendsCurrentValues();
+    if (drawChartsToo) this.drawCharts();
+  }
+
+  // 刷新对比表所有单元格：计算左值 lv、右值 rv、差值 d=rv-lv 与相对变化率（lv=0 时显示破折号避免除零）
+  private updateTableCells(): void {
+    const mL = this.leftKernel.getMetricsSnapshot();
+    const mR = this.rightKernel.getMetricsSnapshot();
+    const fL = this.leftKernel.memory.getFreePoolFrames();
+    const fR = this.rightKernel.memory.getFreePoolFrames();
+    for (const def of METRIC_ROWS) {
+      const nodes = this.tableRowNodes.get(def.key);
+      if (!nodes) continue;
+      // 调用该指标定义的取值函数分别得到左右原始数值，并计算右减左的差值 d
+      const lv = def.value(mL, fL);
+      const rv = def.value(mR, fR);
+      const d = rv - lv;
+      setText(nodes.left, def.format(lv));
+      setText(nodes.right, def.format(rv));
+      // 差值列优先使用该指标自定义的 formatDiff（如千分比转百分点），未定义时退回带符号整数格式
+      setText(nodes.diff, def.formatDiff ? def.formatDiff(d) : signedInt(d));
+      // 相对变化以左值为基准取绝对值分母；正变化带 + 号并保留 1 位小数，随后把左右原始数值写入行 dataset
+      const rel = lv === 0 ? null : (d / Math.abs(lv)) * 100;
+      setText(nodes.rel, rel === null ? '—' : `${rel > 0 ? '+' : ''}${rel.toFixed(1)}%`);
+      const row = mustEl(`v3-row-${def.key}`);
+      row.dataset.leftRaw = String(lv);
+      row.dataset.rightRaw = String(rv);
+    }
+  }
+
+  // 绘制四张时间序列曲线图：横轴上限取计划时长、当前 tick 与最新样本 tick 的最大值，避免单步超计划后截断
+  private drawCharts(): void {
+    const s = this.samples;
+    const tick = this.leftKernel.tick;
+    const xMax = Math.max(this.durationTicks, tick, s.at(-1)?.tick ?? 0);
+    const totalFrames = this.leftKernel.getConfig().totalFrames;
+    // 横坐标取值函数统一返回采样点所在的整数 tick
+    const xOf = (item: CompareSample): number => item.tick;
+
+    // 图 1：FreePool 水位曲线，纵轴固定 0~物理总片数 totalFrames，直观对比公共空闲池消耗速度
+    drawTimeChart<CompareSample>(
+      mustEl<HTMLCanvasElement>('v3-chart-1'),
+      s,
+      xOf,
+      [
+        { label: '左 FreePool', color: LEFT_COLOR, axis: 'left', value: (p) => p.leftFree },
+        { label: '右 FreePool', color: RIGHT_COLOR, axis: 'left', value: (p) => p.rightFree },
+      ],
+      { xMax, leftUnit: 'FreePool 片数', leftMin: 0, leftMax: totalFrames },
+    );
+
+    // 图 2：准入率画实线、半满滞留率画虚线（左右虚线间隔图案不同便于区分），统一使用 0~100% 纵轴
+    drawTimeChart<CompareSample>(
+      mustEl<HTMLCanvasElement>('v3-chart-2'),
+      s,
+      xOf,
+      [
+        { label: '左准入率', color: LEFT_COLOR, axis: 'left', value: (p) => p.leftAdmission / 10 },
+        { label: '右准入率', color: RIGHT_COLOR, axis: 'left', value: (p) => p.rightAdmission / 10 },
+        { label: '左半满率', color: LEFT_COLOR, axis: 'left', dashed: true, dashPattern: [7, 4], value: (p) => p.leftRetained / 10 },
+        { label: '右半满率', color: RIGHT_COLOR, axis: 'left', dashed: true, dashPattern: [2, 3], value: (p) => p.rightRetained / 10 },
+      ],
+      { xMax, leftUnit: '百分比 %（实线准入 / 虚线半满）', leftMin: 0, leftMax: 100 },
+    );
+
+    // 图 3：双纵轴对比——左轴累计 OOM 拒绝次数（左右策略色），右轴完成任务批次完成数（紫/绿两色）
+    drawTimeChart<CompareSample>(
+      mustEl<HTMLCanvasElement>('v3-chart-3'),
+      s,
+      xOf,
+      [
+        { label: '左 OOM', color: LEFT_COLOR, axis: 'left', value: (p) => p.leftOom },
+        { label: '右 OOM', color: RIGHT_COLOR, axis: 'left', value: (p) => p.rightOom },
+        { label: '左完成批次', color: '#C084FC', axis: 'right', value: (p) => p.leftCompleted },
+        { label: '右完成批次', color: '#34D399', axis: 'right', value: (p) => p.rightCompleted },
+      ],
+      { xMax, leftUnit: '累计 OOM 次数', rightUnit: '完成任务/批次', leftMin: 0, rightMin: 0 },
+    );
+
+    // 图 4：累计 Slab 整片归还次数曲线，衡量 Slab 页片周转回收活跃度，纵轴下限固定为 0
+    drawTimeChart<CompareSample>(
+      mustEl<HTMLCanvasElement>('v3-chart-4'),
+      s,
+      xOf,
+      [
+        { label: '左 Slab 归还', color: LEFT_COLOR, axis: 'left', value: (p) => p.leftSlab },
+        { label: '右 Slab 归还', color: RIGHT_COLOR, axis: 'left', value: (p) => p.rightSlab },
+      ],
+      { xMax, leftUnit: 'slabPagesRecycled 次', leftMin: 0 },
+    );
+  }
+
+  // 构建导出 CSV 的客观指标摘要数据行：使用未格式化的原始数值，附带差值与保留两位小数的相对变化百分比
+  private buildSummaryCsvRows(): Array<Array<string | number>> {
+    const mL = this.leftKernel.getMetricsSnapshot();
+    const mR = this.rightKernel.getMetricsSnapshot();
+    const fL = this.leftKernel.memory.getFreePoolFrames();
+    const fR = this.rightKernel.memory.getFreePoolFrames();
+    const rows: Array<Array<string | number>> = [];
+    for (const def of METRIC_ROWS) {
+      const lv = def.value(mL, fL);
+      const rv = def.value(mR, fR);
+      // 相对变化以左值绝对值为分母计算百分比并保留两位小数，左值为 0 时用破折号表示不可比
+      const rel = lv === 0 ? '—' : `${(((rv - lv) / Math.abs(lv)) * 100).toFixed(2)}%`;
+      rows.push([def.label, lv, rv, rv - lv, rel]);
+    }
+    return rows;
+  }
+
+  // 导出实验 CSV：包含配置摘要区、12 项指标当前汇总表与全部历史时间序列，开头加 UTF-8 BOM 防止表格软件乱码
+  async exportCompareCsv(): Promise<SaveOutcome> {
+    const lc = this.leftKernel.getConfig();
+    const rc = this.rightKernel.getConfig();
+    const tick = this.leftKernel.tick;
+    // 第一段为实验配置摘要行：场景、种子、tick、时长、左右策略组、核数与调度算法、K 配置与同步一致性结论
+    const rows: Array<Array<string | number>> = [
+      ['SimOS 同负载双实例对比实验导出', ''],
+      ['场景 scenarioId', this.scenarioId],
+      ['种子 seed', this.seed],
+      ['当前 tick', tick],
+      ['durationTicks', this.durationTicks],
+      ['左策略组', lc.policyGroup],
+      ['右策略组', rc.policyGroup],
+      ['左 CPU 核数 / 调度', `${lc.cpuCount} / ${lc.schedulerAlgorithm}`],
+      ['右 CPU 核数 / 调度', `${rc.cpuCount} / ${rc.schedulerAlgorithm}`],
+      ['左 K 配置', lc.kConfig],
+      ['右 K 配置', rc.kConfig],
+      ['左右 tick 严格一致', this.leftKernel.tick === this.rightKernel.tick ? '是' : '否'],
+      [],
+      // 第二段为客观指标当前值汇总表头（后接 buildSummaryCsvRows 的 12 行数据）
+      ['客观指标摘要', `左侧 ${lc.policyGroup}`, `右侧 ${rc.policyGroup}`, '差值（右-左，原始单位）', '相对变化 %'],
+      ...this.buildSummaryCsvRows(),
+      [],
+      // 第三段为历史采样时间序列标题说明行与 13 列字段表头（1 列 tick + 左右各 6 项指标）
+      ['历史采样时间序列（每 25 tick 采样，原始单位：帧片 / 千分比 ‰ / 次数）'],
+      [
+        'tick',
+        'left_free_pool_frames', 'right_free_pool_frames',
+        'left_retained_permille', 'right_retained_permille',
+        'left_admission_permille', 'right_admission_permille',
+        'left_oom_reject_count', 'right_oom_reject_count',
+        'left_completed_task_count', 'right_completed_task_count',
+        'left_slab_pages_recycled', 'right_slab_pages_recycled',
+      ],
+    ];
+    // 把全部历史时间序列采样点逐行追加到 CSV 数据区（原始帧片 / 千分比 / 次数单位）
+    for (const p of this.samples) {
+      rows.push([
+        p.tick, p.leftFree, p.rightFree, p.leftRetained, p.rightRetained,
+        p.leftAdmission, p.rightAdmission, p.leftOom, p.rightOom,
+        p.leftCompleted, p.rightCompleted, p.leftSlab, p.rightSlab,
+      ]);
+    }
+    // 拼接 UTF-8 BOM 与 CSV 文本，优先走 Electron 原生另存为对话框，非 Electron 环境自动退化为浏览器下载
+    const content = '\uFEFF' + buildCsv(rows);
+    // 默认文件名包含场景、种子与当前 tick，文件类型过滤器限定为 CSV 表格
+    return saveTextContent({
+      defaultName: `simos_compare_${this.scenarioId}_${this.seed}_${tick}.csv`,
+      content,
+      filters: [{ name: 'CSV 表格', extensions: ['csv'] }],
+      filterName: 'CSV 表格',
+      extensions: ['csv'],
+    });
+  }
+
+  // 展示导出结果反馈：区分用户取消对话框与成功导出，同步更新导出状态栏文本并弹出对应类型 Toast
+  private showExportFeedback(res: SaveOutcome): void {
+    const msg = res.canceled
+      ? '导出已取消（用户关闭原生另存为对话框）'
+      : `已导出实验 CSV：${res.filePath ?? '浏览器下载已触发'}（UTF-8 BOM，共 ${this.samples.length} 个时间序列采样点）`;
+    setText(mustEl('v3-export-status'), msg);
+    showGlobalToast(msg, res.canceled ? 'warning' : 'success');
+  }
+
+  // 帧循环驱动：非激活视图直接跳过；运行时按 120 tick/s 折算步进欠账（单帧最多 60 tick），保证双实例同速推进
+  renderFrame(_ts: number, deltaMs: number, active: boolean): void {
+    if (!active) return;
+    this.frameNo += 1;
+    if (this.v3Running) {
+      // 帧间隔限制在 0~100ms 防后台切回大步跳变，把毫秒折算为 120 tick/s 的欠账后取整步进
+      this.tickDebt += (Math.min(100, Math.max(0, deltaMs)) * 120) / 1000;
+      // 取欠账的整数部分作为本帧步数并夹取单帧上限 60，避免低帧率时单帧追赶过多 tick 造成卡顿
+      let steps = Math.floor(this.tickDebt);
+      if (steps > 60) steps = 60;
+      if (steps >= 1) {
+        // 扣除本次实际执行的整数步（Math.max 兜底确保欠账非负），小数余量累积到下一帧继续用
+        this.tickDebt = Math.max(0, this.tickDebt - steps);
+        this.stepBoth(steps, false);
+      }
+      // 到达目标时长终点：自动暂停、把按钮切为“重新运行对比”、强制补采终点样本并完整刷新一次画面后提前返回
+      if (this.leftKernel.tick >= this.durationTicks) {
+        this.v3Running = false;
+        this.updateRunButton();
+        this.recordSample(true);
+        this.refreshAllPanels(true);
+        this.lastChartTs = _ts;
+        this.lastUiTs = _ts;
+        return;
+      }
+    }
+    // 运行中的分频节流：指标与小矩阵面板每 180ms 刷新一次（不重画曲线），曲线与图例每 110ms 刷新一次
+    const ts = _ts;
+    if (ts - this.lastUiTs >= 180) {
+      this.lastUiTs = ts;
+      this.refreshAllPanels(false);
+    }
+    if (ts - this.lastChartTs >= 110) {
+      this.lastChartTs = ts;
+      this.drawCharts();
+      this.refreshLegendsCurrentValues();
+    }
+  }
+
+  // 对外公开的 CSV 导出方法（供应用菜单或调试接口调用），复用导出逻辑并统一显示结果反馈
+  exportCsvPublic(): Promise<SaveOutcome> {
+    return this.exportCompareCsv().then((res) => {
+      this.showExportFeedback(res);
+      return res;
+    });
+  }
+
+  // 返回左侧当前策略组的短标签（供外部调试或测试读取）
+  getLeftPolicyLabel(): string {
+    return getPolicyPreset(this.leftKernel.getConfig().policyGroup).shortLabel;
+  }
+
+  // 返回当前已记录的历史时间序列采样点数量
+  getSampleCount(): number {
+    return this.samples.length;
+  }
+}

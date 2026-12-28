@@ -1,55 +1,149 @@
-/**
- * 组长工作区边界检查。
- *
- * 该脚本只扫描当前组长目录，避免把尚未接入的成员目录误判为组长模块。
- * 它使用 TypeScript AST 检查 any、禁用系统时钟和随机源，以及策略目录导入。
- */
+// scripts/check_boundaries.mjs —— 基于 TypeScript AST 语法树检查（设计 v2.5.5 §9.5 权威逻辑）
+// 不受注释、字符串、"https://" 或正则字面量 /[/*]/ 干扰。
+// 导出纯函数 checkBoundaries(rootDir): string[] 供 Vitest 直接单测（绝不在函数内 process.exit）；仅在命令行入口失败时退出。
+// default01Dir 锚定本脚本所在的 01 目录，因此无论 cwd 是仓库根还是 01 目录，默认扫描的都是 01/src/core、01/src/ui、01/src/world。
 import ts from 'typescript';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-function walk(dir, files = []) {
-  // 递归收集组长目录源码，不扫描 dist 和成员目录。
-  if (!fs.existsSync(dir)) return files;
-  for (const name of fs.readdirSync(dir)) {
-    // 文件系统遍历顺序不参与规则判断，错误最终按发现顺序返回。
-    const file = path.join(dir, name);
-    if (fs.statSync(file).isDirectory()) walk(file, files);
-    else if (/\.(ts|tsx)$/.test(name)) files.push(file);
+// 以脚本自身 URL 定位 01 组长目录作为默认扫描根，保证从仓库根或任意目录调用结果一致。
+const default01Dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+// 递归收集目录下全部 .ts / .tsx 文件路径；目录不存在时返回空集便于按需扫描子目录。
+function walkTs(dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  // 对文件名排序后再遍历，使扫描与报错顺序跨平台、跨文件系统保持确定。
+  for (const name of fs.readdirSync(dir).slice().sort()) {
+    const p = path.join(dir, name);
+    if (fs.statSync(p).isDirectory()) walkTs(p, out);
+    else if (/\.(ts|tsx)$/.test(name)) out.push(p);
   }
-  return files;
+  return out;
 }
 
-export function checkBoundaries(rootDir = process.cwd()) {
-  // 以调用方传入的组长目录为根，避免从仓库根误扫其它工作包。
-  const sourceRoot = path.resolve(rootDir, 'src');
+// 策略层严禁出现的未来寿命/负载提示字段名集合：防止策略借负载模板预填信息“偷看未来”破坏公平性。
+const FORBIDDEN_POLICY_IDS = new Set([
+  'willFreeAt', 'futureFreeTick', 'expectedLife', 'plannedDuration', 'lifetimeHint', 'workloadHintForScenario',
+  // 同时封禁 §6.5 计划持有期字段名，防止策略层通过参数别名读到未来释放计划
+  'plannedHoldTicks',
+]);
+// 策略层模块导入白名单：只允许同目录相对模块以及类型定义、内核随机源两个指定上级模块。
+const ALLOWED_POLICY_IMPORT = (spec) => spec.startsWith('./') || spec === '../types' || spec === '../prng';
+
+// 只从 AST 确认的注释区间里检测 @ts-ignore / @ts-expect-error，字符串字面量中的同名文本不误伤，正则 /[/*]/ 也不干扰。
+function collectComments(sf, code) {
+  // 同一注释区间可能被相邻节点的 leading/trailing 同时扫到，用起点 pos 去重避免重复记录。
+  const seen = new Set();
+  const comments = [];
+  const pushRange = (ranges) => {
+    for (const r of ranges ?? []) {
+      if (!seen.has(r.pos)) {
+        seen.add(r.pos);
+        comments.push(code.slice(r.pos, r.end));
+      }
+    }
+  };
+  // 前导注释从 getFullStart（含前导 trivia 的起点）查，尾部同行注释从节点末尾 getEnd 查，再递归全部子节点。
+  const visitComments = (node) => {
+    pushRange(ts.getLeadingCommentRanges(code, node.getFullStart()));
+    pushRange(ts.getTrailingCommentRanges(code, node.getEnd()));
+    ts.forEachChild(node, visitComments);
+  };
+  visitComments(sf);
+  // 文件末尾最后一条语句之后的尾注释不附属于任何节点尾部，需以 sf.end 额外补查一次。
+  pushRange(ts.getLeadingCommentRanges(code, sf.end));
+  return comments;
+}
+
+// 纯函数边界检查入口：返回错误描述字符串数组（空数组代表通过），自身绝不调用 process.exit，方便单测断言。
+export function checkBoundaries(rootDir = default01Dir) {
+  const resolvedRoot = path.resolve(rootDir);
   const errors = [];
-  for (const file of walk(sourceRoot)) {
+  // 统一把绝对路径转成相对扫描根的路径用于报错展示，跨机器日志可读且稳定。
+  const rel = (f) => path.relative(resolvedRoot, f);
+  const policyDir = path.resolve(resolvedRoot, 'src/core/policy');
+  // 策略文件集合同时用于 isPolicy 判定与运行时文件合并；统一 path.resolve 成绝对路径防止相对路径格式差异漏判。
+  const policyFiles = new Set(walkTs(policyDir).map((f) => path.resolve(f)));
+  // 运行时公平性约束覆盖范围：内核核心、界面层与负载世界模板。
+  const runtimeFiles = [
+    ...walkTs(path.join(resolvedRoot, 'src/core')),
+    ...walkTs(path.join(resolvedRoot, 'src/ui')),
+    ...walkTs(path.join(resolvedRoot, 'src/world')), // 负载模板同样严禁 Math.random / Date.now
+  ].map((f) => path.resolve(f));
+  // 策略文件本身位于 src/core 下会与 runtimeFiles 重叠，用 Set 合并去重保证每文件只解析一次 AST。
+  const allFiles = new Set([...policyFiles, ...runtimeFiles]);
+
+  for (const file of allFiles) {
     const code = fs.readFileSync(file, 'utf8');
-    const source = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true);
-    const relative = path.relative(rootDir, file);
+    const isPolicy = policyFiles.has(file);
+    // 第 4 参 setParentNodes=true 建立父指针，保证 forEachChild 遍历及语法节点判定正常。
+    const sf = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true);
+    // 只对 AST 确认的真实注释区间查绕过类型契约指令，字符串字面量或正则里的同形字符不会误判。
+    const comments = collectComments(sf, code);
+    if (comments.some((c) => /@ts-ignore|@ts-expect-error/.test(c))) {
+      errors.push(`${rel(file)}: 禁止使用 @ts-ignore / @ts-expect-error 绕过类型契约`);
+    }
+
+    // 深度优先递归访问语法树每个节点；规则全部基于 AST 节点类型而非字符串搜索，抗注释与文本干扰。
     const visit = (node) => {
-      // AST 检查比文本正则更可靠，不会把注释和字符串误判成调用。
-      if (node.kind === ts.SyntaxKind.AnyKeyword) errors.push(relative + ': 禁止显式 any');
+      // 1. import / export ... from 静态与导出转发
+      if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+        const spec = node.moduleSpecifier.text;
+        // 策略文件只能引用白名单相对模块，切断对场景模板、fs、网络等外部依赖的静态引入。
+        if (isPolicy && !ALLOWED_POLICY_IMPORT(spec)) errors.push(`${rel(file)}: 策略层 import/export 非白名单模块 "${spec}"`);
+        // 先知寿命档参考模块属于实验层隔离对象，非 tools/ 的 src/ 文件一律不得静态引用。
+        if (!isPolicy && spec.includes('oracle_policy')) errors.push(`${rel(file)}: 非实验文件禁止引用 oracle_policy（仅 tools/ 允许）`);
+      }
+      // 2. 动态 import('...') 与 require('...') 以及时钟/随机调用
       if (ts.isCallExpression(node)) {
-        const callee = node.expression.getText(source);
+        // 动态 import() 在 AST 中是 expression.kind 为 ImportKeyword 的调用表达式，规则与静态 import 保持一致。
+        if (node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
+          const spec = node.arguments[0].text;
+          if (isPolicy && !ALLOWED_POLICY_IMPORT(spec)) errors.push(`${rel(file)}: 策略层动态 import 非白名单模块 "${spec}"`);
+          if (!isPolicy && spec.includes('oracle_policy')) errors.push(`${rel(file)}: 非实验文件禁止动态 import oracle_policy`);
+        }
+        // CommonJS require 同样禁止策略层使用（策略只允许白名单 ES import），并检查是否绕过隔离引入先知参考。
+        if (ts.isIdentifier(node.expression) && node.expression.text === 'require' && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
+          const spec = node.arguments[0].text;
+          if (isPolicy) errors.push(`${rel(file)}: 策略层禁止 require("${spec}")（只允许白名单 ES import）`);
+          else if (spec.includes('oracle_policy')) errors.push(`${rel(file)}: 非实验文件禁止 require oracle_policy`);
+        }
+        // 取被调用表达式的源码文本精确匹配非确定性随机源与墙钟/单调时钟读取接口，保障仿真完全确定性。
+        const callee = node.expression.getText(sf);
         if (callee === 'Math.random' || callee === 'Date.now' || callee === 'performance.now') {
-          errors.push(relative + ': 禁止非确定性随机源或系统时钟');
+          errors.push(`${rel(file)}: 核心/策略/界面/世界模板代码禁用 ${callee}()`);
         }
       }
+      // 3. 策略层禁用未来寿命/场景提示标识符（含 obj.workloadHintForScenario 与 obj['workloadHintForScenario']）
+      // 覆盖点号属性访问与裸变量标识符两种情况（两者在 AST 中都是 Identifier 节点）。
+      if (isPolicy && ts.isIdentifier(node) && FORBIDDEN_POLICY_IDS.has(node.text)) {
+        errors.push(`${rel(file)}: 策略层代码引用禁用字段标识 ${node.text}`);
+      }
+      // 额外拦截 obj['禁用字段'] 字符串字面量下标写法，防止把字段名放进字符串规避标识符检查。
+      if (isPolicy && ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression) && FORBIDDEN_POLICY_IDS.has(node.argumentExpression.text)) {
+        errors.push(`${rel(file)}: 策略层通过字符串下标访问禁用字段 ${node.argumentExpression.text}`);
+      }
+      // 4. 全库禁止 any 关键字（as any、: any 均为 SyntaxKind.AnyKeyword 节点）
+      if (node.kind === ts.SyntaxKind.AnyKeyword) {
+        errors.push(`${rel(file)}: 禁止使用显式 any 类型（请补齐真实类型定义）`);
+      }
+      // 继续递归当前节点的所有直接子节点，确保嵌套在函数体、回调、条件表达式深处的违规节点也被检查。
       ts.forEachChild(node, visit);
     };
-    visit(source);
+    visit(sf);
   }
   return errors;
 }
 
+// 仅在作为命令行脚本直接运行时读取可选根目录参数并打印结果；被 Vitest 等 import 时只导出纯函数不退出进程。
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isCli) {
-  const errors = checkBoundaries(process.cwd());
-  if (errors.length > 0) {
-    console.error(errors.join('\n'));
-    process.exitCode = 1;
+  const targetRoot = process.argv[2] ? path.resolve(process.argv[2]) : default01Dir;
+  const errs = checkBoundaries(targetRoot);
+  if (errs.length) {
+    console.error(errs.join('\n'));
+    process.exit(1);
   }
+  console.error(`边界与公平性 AST 检查通过（扫描根：${targetRoot}；导入白名单/未来字段/随机源时钟/any/oracle 隔离全部通过）`);
 }

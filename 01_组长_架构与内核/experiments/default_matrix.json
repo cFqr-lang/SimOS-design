@@ -1,0 +1,73 @@
+{
+  "version": "2.5.5",
+  "seedStart": 2026001,
+  "defaultSeedCount": 30,
+  "fallbackSeedCount": 20,
+  "defaultTicks": 20000,
+  "jobsPerSeed": 77,
+  "calibration": {
+    "scenarios": ["S1", "S2", "S5"],
+    "groupId": "G4_OURS",
+    "ticks": 5000,
+    "thresholdMs": 5000
+  },
+  "subMatrices": [
+    {
+      "kind": "grid",
+      "id": "main",
+      "label": "主对比（5 组 × 6 场景）",
+      "groups": ["G1_FF", "G2_BF", "G3_FQ", "G6_SITE_ONLY", "G4_OURS"],
+      "scenarios": ["S1", "S2", "S3", "S4", "S5", "S6"],
+      "kConfig": 3
+    },
+    {
+      "kind": "grid",
+      "id": "holdout",
+      "label": "留出验证（5 组 × H-S1/H-S2）",
+      "groups": ["G1_FF", "G2_BF", "G3_FQ", "G6_SITE_ONLY", "G4_OURS"],
+      "scenarios": ["H-S1", "H-S2"],
+      "kConfig": 3
+    },
+    {
+      "kind": "grid",
+      "id": "ablation",
+      "label": "G4 消融（A1..A5 × S2/S4/S5/S6）",
+      "groups": ["A1_NO_PROFILE", "A2_NO_BEHAV", "A3_NO_ANCHOR", "A4_NO_CLUSTER", "A5_NO_COMPACT"],
+      "scenarios": ["S2", "S4", "S5", "S6"],
+      "kConfig": 3
+    },
+    {
+      "kind": "variantGrid",
+      "id": "k_sensitivity",
+      "label": "K 敏感性补跑（K=2 / K=5 × S1/S2/S5，K=3 复用主对比 G4_OURS）",
+      "scenarios": ["S1", "S2", "S5"],
+      "variants": [
+        { "groupId": "G4_K2", "kConfig": 2, "variantTag": "K2" },
+        { "groupId": "G4_K5", "kConfig": 5, "variantTag": "K5" }
+      ]
+    },
+    {
+      "kind": "grid",
+      "id": "oracle",
+      "label": "Oracle-Life 先知意图档参考（G5，非理论上界）",
+      "groups": ["G5_ORACLE"],
+      "scenarios": ["S2", "S5", "S6"],
+      "kConfig": 3
+    },
+    {
+      "kind": "list",
+      "id": "form_factors",
+      "label": "全形态专项 T1/T2/T3（固定 G4 底座）",
+      "jobs": [
+        { "groupId": "G4_OURS__KLT", "scenarioId": "T1", "variantTag": "KLT", "t1Model": "KLT", "kConfig": 3 },
+        { "groupId": "G4_OURS__ULT", "scenarioId": "T1", "variantTag": "ULT", "t1Model": "ULT", "kConfig": 3 },
+        { "groupId": "G4_OURS__LWP", "scenarioId": "T1", "variantTag": "LWP", "t1Model": "LWP", "kConfig": 3 },
+        { "groupId": "G4_OURS__FIBER", "scenarioId": "T1", "variantTag": "FIBER", "t1Model": "FIBER", "kConfig": 3 },
+        { "groupId": "G4_OURS__RR", "scenarioId": "T2", "variantTag": "RR", "schedulerAlgorithm": "RR", "kConfig": 3 },
+        { "groupId": "G4_OURS__PRIORITY", "scenarioId": "T2", "variantTag": "PRIORITY", "schedulerAlgorithm": "PRIORITY", "kConfig": 3 },
+        { "groupId": "G4_OURS__N2", "scenarioId": "T3", "variantTag": "N=2", "lwpN": 2, "kConfig": 3 },
+        { "groupId": "G4_OURS__N4", "scenarioId": "T3", "variantTag": "N=4", "lwpN": 4, "kConfig": 3 }
+      ]
+    }
+  ]
+}

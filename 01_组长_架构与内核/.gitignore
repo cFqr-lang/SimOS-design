@@ -1,0 +1,9 @@
+# 01_组长_架构与内核 局部忽略规则（不影响仓库根 .gitignore）
+node_modules/
+dist/
+results/
+release/
+reports/generated/
+*.log
+__pycache__/
+*.pyc

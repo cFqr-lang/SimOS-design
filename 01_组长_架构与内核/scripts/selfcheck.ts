@@ -1,14 +1,19 @@
 /**
- * 无头确定性自检。
- *
- * 运行固定种子并输出指纹，供桌面菜单和干净电脑验收时交叉核对。
+ * 无头确定性自检 CLI（设计 §8.4）。
+ * stdout 严格只打印 3 行 `seed=<n> fingerprint=<16hex>`，与桌面菜单自检共享同一实现。
+ * 所有路径均通过模块相对 import 解析，与 process.cwd() 无关。
  */
-import { runBatch } from '../src/world/batch_entry';
+import { computeSelfcheckLines } from '../src/world/selfcheck';
 
-// 固定三组验收种子，桌面自检和 Node 自检必须使用同一清单。
-const seeds = [99, 100, 101];
-for (const seed of seeds) {
-  // 每组跑同一长度，输出只包含可跨机比较的 JSON 字段。
-  const result = runBatch(seed, 10000);
-  console.log(JSON.stringify({ seed: result.seed, fingerprint: result.fingerprint, errors: result.invariantErrors }));
+// 薄包装入口：计算与桌面菜单自检完全一致的 3 组种子指纹文本。
+try {
+  const lines = await computeSelfcheckLines();
+  // stdout 严格只打印这 3 行指纹（seed=<n> fingerprint=<16hex>），供脚本逐行比对，绝不夹带其他日志。
+  for (const line of lines) {
+    console.log(line);
+  }
+} catch (err: unknown) {
+  // 异常堆栈只写 stderr，stdout 不污染指纹契约，并以非 0 退出码结束进程。
+  console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+  process.exitCode = 1;
 }
