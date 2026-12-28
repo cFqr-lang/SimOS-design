@@ -1,0 +1,22 @@
+# SimOS Docker 辅助环境（01 维护，设计 §10.1、§10.4）
+# 用法：
+#   docker compose run --rm experiments                                  # 默认 3 种子冒烟（231 局）
+#   docker compose run --rm experiments npx tsx tools/run_experiments.ts --seeds 30   # 正式 2310 局
+#   docker compose up -d web                                             # http://localhost:8080 辅助网页预览
+services:
+  experiments:
+    build:
+      context: .
+      dockerfile: Dockerfile.experiments
+      args:
+        NPM_CONFIG_REGISTRY: ${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}
+    volumes:
+      - ./results:/work/results
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+      args:
+        NPM_CONFIG_REGISTRY: ${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}
+    ports:
+      - "8080:80"

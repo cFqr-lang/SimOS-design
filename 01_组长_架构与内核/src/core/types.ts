@@ -313,6 +313,7 @@ export interface ZoneSummary {
   slabPageCount: number;                     // 当前非共享 Slab 页总数（供压力微调）
   retainedPermille: number;                  // 当前非共享半满滞留页比例千分比
   partialPagesByClass: Record<string, number>; // slotSize 字符串 -> 未满 Slab 页数
+  clusterSiteCounts?: Record<string, number>; // 【D2 软冻结期只增可选字段，§6.2 L964 聚簇加分证据】key=`${slotSize}:${lifeClass}:${allocSiteId}`、value=本区该寿命档同站点未满非共享 Slab 页数；缺省视为无跨区证据
 }
 
 export interface GlobalPressureView {

@@ -3,7 +3,8 @@
  * stdout 严格只打印 3 行 `seed=<n> fingerprint=<16hex>`，与桌面菜单自检共享同一实现。
  * 所有路径均通过模块相对 import 解析，与 process.cwd() 无关。
  */
-import { computeSelfcheckLines } from '../src/world/selfcheck';
+// 四包镜像布局下引用 01 的 selfcheck；合并单树时 merge_mirror.mjs 自动归一为 ../src/world/selfcheck。
+import { computeSelfcheckLines } from '../01_组长_架构与内核/src/world/selfcheck';
 
 // 薄包装入口：计算与桌面菜单自检完全一致的 3 组种子指纹文本。
 try {

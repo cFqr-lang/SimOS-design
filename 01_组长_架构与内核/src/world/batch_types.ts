@@ -24,7 +24,7 @@ export interface RunBatchOptions {
 // 矩阵实验单任务描述：由实验矩阵展开得到，可跨 worker_threads 结构化克隆传输。
 export interface ExperimentJob {
   groupId: string;
-  scenarioId: ScenarioId | 'T1';
+  scenarioId: ScenarioId | 'T1' | 'T2' | 'T3';
   seed: number;
   ticks?: number;
   kConfig?: 2 | 3 | 5;

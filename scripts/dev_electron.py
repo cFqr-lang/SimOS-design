@@ -28,11 +28,10 @@ def find_node() -> str:
 
 
 def main() -> int:
-    """在仓库根目录启动组长工作区开发脚本，并透传退出码。"""
+    """在仓库根目录启动 SimOS Electron 开发脚本，并透传退出码。"""
 
-    leader_dir = Path(__file__).resolve().parents[1]
-    root_dir = leader_dir.parent
-    script = leader_dir / "scripts" / "dev-electron.mjs"
+    root_dir = Path(__file__).resolve().parents[1]
+    script = root_dir / "scripts" / "dev-electron.mjs"
 
     command = [find_node(), str(script)]
     process = subprocess.Popen(command, cwd=root_dir)

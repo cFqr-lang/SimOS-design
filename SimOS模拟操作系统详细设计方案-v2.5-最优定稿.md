@@ -1441,14 +1441,14 @@ export interface LoadedInstr {
 
 ### 9.2 工程目录树与文件级所有权（按 01/02/03/04 唯一编号对齐现行目录）
 
-> **编号与镜像路径说明**：成员编号只有 **01 / 02 / 03 / 04**，分别对应 `01_组长_架构与内核`、`02_成员_进程线程与调度`、`03_成员_内存管理与寿命策略`、`04_成员_设备世界与可视化`。当前各文件存放在所属编号目录内并保留合并后的相对路径（镜像路径），下表给出**合并回同一棵工程树后的唯一路径与唯一主责编号**。同一文件只有一个主责编号，合并位置不改变归属。旧 A/B/C/D 成员代号已废止，逐模块换算表见根《技术选型与四人分工.md》。根 `package.json` 与 `package-lock.json` 归 01 收口维护。
+> **编号与目录布局说明（现行标准工程根布局）**：成员编号只有 **01 / 02 / 03 / 04**，分别对应 `01_组长_架构与内核`、`02_成员_进程线程与调度`、`03_成员_内存管理与寿命策略`、`04_成员_设备世界与可视化`。为使仓库根成为标准可运行的 Electron+Vite 工程（`npm start` 开发直启、`npm run pack:win` 产出至 `release/`），**桌面壳层与统一工程入口直接放在仓库根**（`electron/`、`scripts/` 中 01 的门禁/自检/合并/打包脚本、`assets/`、`index.html`、`tsconfig.json`、`vite.config.ts`、`electron-builder.yml`、`afterPack.cjs`、`package.json`）；**四个成员目录保留各自模块镜像子目录**（`src/`、`tests/`，以及 03 的 `tools/`、04 的 `tools/`、`scripts/run_experiments.ts`、`experiments/`），跨包相对 import 原地可编译测试，四个成员目录内不再放置 bat/exe 启动目录。下方树给出**合并后的单棵工程树标准路径**（根壳层路径即仓库根当前路径，`src/`/`tools/`/`experiments/`/`tests/` 在合并时由四个成员目录对应子目录并入），由 `node scripts/merge_mirror.mjs --out <dir>` 在临时目录自动合并，不改动源码目录。同一文件只有一个主责编号，旧 A/B/C/D 成员代号已废止，逐模块换算表见根《技术选型与四人分工.md》。根 `package.json` 与 `package-lock.json` 归 01 收口维护。
 
 ```text
-OS-course-design/  （当前未合并时，下列相对路径分别位于对应编号的镜像目录下）
+OS-course-design/  （合并单树标准路径；根壳层文件现即位于仓库根，模块路径位于对应编号镜像子目录下）
 ├── README.md                                  # 仓库导航（01）
 ├── SimOS模拟操作系统详细设计方案-v2.5-最优定稿.md # 本文档（01 维护分工与契约章节）
 ├── .gitignore / .dockerignore                 # 忽略产物与构建上下文（01）
-├── index.html                                 # Vite 入口 HTML，引用 /src/ui/main.ts（01 维护入口壳，04 实现 main.ts）
+├── index.html                                 # 根工程入口 HTML（四包直连时引用 /04_.../src/ui/main.ts，合并单树为 /src/ui/main.ts；01 壳、04 实现 main.ts）
 ├── package.json / package-lock.json           # main 与 scripts 合并、锁版本（01 统一收口，全员 npm ci）
 ├── tsconfig.json / vite.config.ts             # strict TS 与 Vite base:'./' 构建配置（01）
 ├── electron-builder.yml / afterPack.cjs       # 打包配置与 mac ad-hoc 签名钩子（01）
@@ -1718,6 +1718,7 @@ export interface ZoneSummary {
   slabPageCount: number;                     // 当前非共享 Slab 页总数（供压力微调）
   retainedPermille: number;                  // 当前非共享半满滞留页比例千分比
   partialPagesByClass: Record<string, number>; // slotSize 字符串 -> 未满 Slab 页数
+  clusterSiteCounts?: Record<string, number>; // 【D2 软冻结期只增可选字段，§6.2 L964 聚簇加分证据】key=`${slotSize}:${lifeClass}:${allocSiteId}`、value=本区该寿命档同站点未满非共享 Slab 页数；缺省视为无跨区证据
 }
 
 export interface GlobalPressureView {

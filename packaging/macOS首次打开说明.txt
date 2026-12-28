@@ -1,0 +1,26 @@
+SimOS macOS 首次打开说明
+========================
+
+软件包内包含 Apple Silicon（arm64）与 Intel（x64）两个架构的 .dmg 与 .zip（内附 SimOS.app），请按你的 Mac 芯片选择对应版本。
+
+重要说明（诚实告知）：
+本软件采用本地 ad-hoc 签名（codesign --force --deep --sign -），仅用于课程内部演示与离线分发，
+不等同于 Apple 官方开发者证书签名与 Apple 公证（Notarization）。因此 macOS Gatekeeper 首次打开时可能拦截。
+
+方法一（推荐，终端一行解除隔离属性）：
+1. 把 SimOS.app 拖入“应用程序”（/Applications）目录。
+2. 打开“终端”，执行：
+   xattr -cr /Applications/SimOS.app
+   （若提示权限不足，可在命令前加 sudo 执行）
+3. 双击 /Applications/SimOS.app 正常启动。
+
+方法二（访达图形界面）：
+1. 在“访达”中找到 SimOS.app，按住 Control 点击（或右键）选择“打开”。
+2. 在弹出的提示框中再次点击“打开”确认。
+
+若仍被系统拦截，可重新执行一次本地 ad-hoc 签名：
+   codesign --force --deep --sign - /Applications/SimOS.app
+然后再次执行 xattr -cr /Applications/SimOS.app。
+
+跨机一致性自检：
+启动后点击菜单栏“帮助 → 跨机一致性自检”，应与 Windows 便携版及命令行自检输出完全相同的 3 行指纹。

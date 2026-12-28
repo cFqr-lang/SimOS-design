@@ -7,8 +7,8 @@ const { app, BrowserWindow, Menu, dialog, ipcMain } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 
-// 窗口默认标题常量与主窗口实例引用（窗口销毁后需置空或判活）
-const WINDOW_TITLE = 'SimOS 全形态操作系统仿真与寿命感知内存管理';
+// 窗口默认标题常量（严格对齐设计方案 §2.1、§9.3）与主窗口实例引用（窗口销毁后需置空或判活）
+const WINDOW_TITLE = 'SimOS — 可视化操作系统仿真平台';
 let mainWindow = null;
 
 // 选择菜单动作或模态对话框的目标窗口：优先主窗口，其次当前聚焦窗口，再次现存窗口列表第一个，都没有则返回 null
@@ -70,8 +70,8 @@ function normalizeFilters(payload) {
   return [{ name: legacyName, extensions: normalizeExtensions(payload.extensions, ['csv']) }];
 }
 
-// 创建主窗口：默认 1520x960（最小 1280x800），初始隐藏待首屏就绪后再显示，配置严格隔离的 webPreferences
-function createWindow() {
+  // 创建主窗口：默认 1520x960（最小 1280x800），初始隐藏待首屏就绪后再显示，配置严格隔离的 webPreferences
+  function createWindow() {
   const win = new BrowserWindow({
     width: 1520,
     height: 960,
@@ -79,6 +79,7 @@ function createWindow() {
     minHeight: 800,
     show: false,
     title: WINDOW_TITLE,
+    icon: path.join(__dirname, '..', 'assets', 'icon.png'),
     backgroundColor: '#0B1020',
     autoHideMenuBar: false,
     // 安全核心配置：contextIsolation=true 隔离预加载与页面上下文，nodeIntegration=false 禁止页面直接访问 Node API
@@ -108,11 +109,15 @@ function createWindow() {
     if (mainWindow === win) mainWindow = null;
   });
 
-  // 安全加固：禁止页面内通过 window.open 等打开新窗口；拦截 will-navigate 阻止跳转到不同源的站点
+  // 安全加固：禁止页面内通过 window.open 等打开新窗口；拦截 will-navigate 阻止跳转到不同源或非法 URL 的站点
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, url) => {
     const currentUrl = win.webContents.getURL();
-    if (currentUrl && new URL(url).origin !== new URL(currentUrl).origin) event.preventDefault();
+    try {
+      if (!currentUrl || new URL(url).origin !== new URL(currentUrl).origin) event.preventDefault();
+    } catch {
+      event.preventDefault();
+    }
   });
 
   // 开发模式下加载环境变量指定的 Vite 开发服务器 URL，生产模式下加载打包后的本地 dist/index.html
@@ -135,19 +140,21 @@ function createWindow() {
 
 // 构建中文原生应用菜单模板：文件、视图、仿真、帮助四组菜单项，快捷键与点击行为在此集中声明
 function buildApplicationMenu() {
+  // 菜单文案与动作名严格对齐设计方案 §9.3（export-csv/export-config/toggle-run/step-10/reset-sim/self-fingerprint）
+  // 及 §10.5 菜单验收项名称；前端订阅端对这些标准动作名已做完整分发。
   return Menu.buildFromTemplate([
     {
       label: '文件',
       submenu: [
-        // 导出实验 CSV（Ctrl/Cmd+S）：发送菜单动作给渲染进程处理
+        // 导出实验汇总 CSV（Ctrl/Cmd+S）：发送标准动作 export-csv 给渲染进程处理
         {
-          label: '导出实验 CSV',
+          label: '导出实验汇总 CSV',
           accelerator: 'CmdOrCtrl+S',
           click: () => sendMenuAction('export-csv'),
         },
         // 导出当前配置（Ctrl/Cmd+Shift+S）与原生退出菜单项
         {
-          label: '导出当前配置',
+          label: '导出当前仿真配置',
           accelerator: 'CmdOrCtrl+Shift+S',
           click: () => sendMenuAction('export-config'),
         },
@@ -159,7 +166,7 @@ function buildApplicationMenu() {
       label: '视图',
       submenu: [
         // 全屏切换使用 Electron 内置角色 role='togglefullscreen'
-        { label: '全屏', role: 'togglefullscreen', accelerator: 'F11' },
+        { label: '全屏切换', role: 'togglefullscreen', accelerator: 'F11' },
         {
           // 放大页面缩放倍率：每次加 0.1 并用 toFixed(2) 消除浮点误差，上限夹取为 2 倍
           label: '放大',
@@ -179,8 +186,8 @@ function buildApplicationMenu() {
           }),
         },
         {
-          // 重置缩放：一键恢复 1.0 原始倍率（快捷键 Ctrl/Cmd+0）
-          label: '重置缩放',
+          // 恢复缩放：一键恢复 1.0 原始倍率（快捷键 Ctrl/Cmd+0）
+          label: '恢复缩放',
           accelerator: 'CmdOrCtrl+0',
           click: () => withWindow((win) => win.webContents.setZoomFactor(1)),
         },
@@ -194,33 +201,33 @@ function buildApplicationMenu() {
       ],
     },
     {
-      // 仿真菜单：F5 运行/暂停、F10 单步推进 10 tick、F12 复位仿真，全部转发菜单动作给前端处理
+      // 仿真菜单：F5 运行/暂停、F10 单步 10 tick、F12 复位当前场景，全部按 §9.3 标准动作名转发
       label: '仿真',
       submenu: [
         {
-          label: '运行/暂停',
+          label: '运行 / 暂停',
           accelerator: 'F5',
-          click: () => sendMenuAction('run-pause'),
+          click: () => sendMenuAction('toggle-run'),
         },
         {
-          label: '单步推进 10 tick',
+          label: '单步 10 tick',
           accelerator: 'F10',
-          click: () => sendMenuAction('step'),
+          click: () => sendMenuAction('step-10'),
         },
         {
-          label: '复位仿真',
+          label: '复位当前场景',
           accelerator: 'F12',
-          click: () => sendMenuAction('reset'),
+          click: () => sendMenuAction('reset-sim'),
         },
       ],
     },
     {
-      // 帮助菜单：跨机一致性自检转发 selfcheck 动作；“关于 SimOS”直接在当前窗口弹出原生说明对话框
+      // 帮助菜单：跨机一致性自检转发标准动作 self-fingerprint；“关于 SimOS”弹出原生说明对话框
       label: '帮助',
       submenu: [
         {
           label: '跨机一致性自检',
-          click: () => sendMenuAction('selfcheck'),
+          click: () => sendMenuAction('self-fingerprint'),
         },
         {
           label: '关于 SimOS',
@@ -229,9 +236,9 @@ function buildApplicationMenu() {
             void dialog.showMessageBox(win, {
               type: 'info',
               title: '关于 SimOS',
-              message: 'SimOS 全形态操作系统仿真平台',
+              message: 'SimOS 可视化操作系统仿真平台 v1.0.0',
               detail: [
-                '基于 SimOS v2.5.5 详细设计方案实现（桌面界面 v2.5.5）。',
+                '基于 SimOS v2.5.5 详细设计方案实现（桌面交付版本 v1.0.0）。',
                 `Electron ${process.versions.electron} / Chromium ${process.versions.chrome}`,
                 '特性：零预留公共 FreePool · K=2/3/5 寿命区份额伸缩 · G3 配额/全局混放防误导染色 · 半满页合并腾空动效',
                 '策略：寿命标签主观路由、在线滑窗画像、行为先验与代码上下文聚簇（G1/G2/G3/G6/G4 与 A1~A5 对照）',

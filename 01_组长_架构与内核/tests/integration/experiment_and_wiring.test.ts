@@ -229,7 +229,7 @@ describe('跨机一致性自检', () => {
     const fps = lines1.map((l) => l.split('fingerprint=')[1]);
     expect(new Set(fps).size).toBe(3);
 
-    const scriptPath = path.join(DIR_01, 'scripts', 'selfcheck.ts');
+    const scriptPath = path.resolve(DIR_01, '..', 'scripts', 'selfcheck.ts');
     const child = spawnSync(process.execPath, ['--import', pathToFileURL(TSX_LOADER).href, scriptPath], {
       cwd: os.tmpdir(),
       encoding: 'utf8',
