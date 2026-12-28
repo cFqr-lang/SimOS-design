@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Kernel } from '../../src/core/kernel';
+import { runBatch } from '../../src/world/batch_entry';
+import type { ScenarioId } from '../../../04_成员_设备世界与可视化/src/world/scenario_types';
 
 describe('集成测试：调度、阻塞恢复、锁与 IPC（v2.5.5 严格对齐）', () => {
   it('解锁直接移交给 ULT 并收尾后再清零宿主 blockedOnBehalfOfUtid', () => {
@@ -618,4 +620,268 @@ describe('集成测试：调度、阻塞恢复、锁与 IPC（v2.5.5 严格对�
       expect([kernelStackFrames, userStackFrames]).toEqual(expected[model]);
     }
   });
+
+  it('test_mixed_waitqueue_kse_ucb_fifo_exec_tag_and_context_finish', () => {
+    /*
+     * 补齐方案 §12.1 `test_kernel_anchor_tag_and_stack_release_guard` 的第 ④ 点跨层语义：
+     * 同一 waitQueue 混杂 KSE 标签（`${pid}:${kseId}`）与 UCB 标签（`${pid}:u${utid}`）时，
+     * UNLOCK 必须严格按 FIFO execTag 顺序移交并唤醒，且各自收尾到正确的 ExecContext（不串 pc/pendingOp/宿主代理标记）。
+     */
+    const kernel = new Kernel({ cpuCount: 1, totalFrames: 256, backgroundDaemons: false });
+    kernel.createProcess('mix_wait', 10);
+    kernel.loadScript('lock_mix', [{ op: 'LOCK', mutexName: 'm_mix' }]);
+    kernel.loadScript('unlock_mix', [{ op: 'UNLOCK', mutexName: 'm_mix' }]);
+
+    const ownerKseId = kernel.createKlt(10, 'lock_mix');
+    const ownerExec = kernel.threads.getKse(ownerKseId)!.execContext;
+    expect(kernel.stepContext(ownerExec, 1, ownerKseId, null)).toBe('ADVANCE');
+    const mutexId = '10:m_mix';
+    expect(kernel.sync.getMutex(mutexId)!.ownerTag).toBe(`10:${ownerKseId}`);
+
+    // 按 KSE1 -> UCB -> KSE2 的顺序进入同一互斥锁 waitQueue
+    const kseW1 = kernel.createKlt(10, 'lock_mix');
+    const hostKseId = kernel.createKlt(10, 'lock_mix');
+    const utidW = kernel.createUlt(10, hostKseId, 'lock_mix');
+    const kseW2 = kernel.createKlt(10, 'lock_mix');
+
+    expect(kernel.stepContext(kernel.threads.getKse(kseW1)!.execContext, 2, kseW1, null)).toBe('BLOCKED');
+    const ucb = kernel.threads.getUcb(utidW)!;
+    expect(kernel.stepContext(ucb.execContext, 3, hostKseId, utidW)).toBe('BLOCKED');
+    expect(kernel.stepContext(kernel.threads.getKse(kseW2)!.execContext, 4, kseW2, null)).toBe('BLOCKED');
+
+    const mutex = kernel.sync.getMutex(mutexId)!;
+    const expectedTags = [`10:${kseW1}`, `10:u${utidW}`, `10:${kseW2}`];
+    expect(mutex.waitQueue).toEqual(expectedTags);
+
+    interface WaiterInfo {
+      tag: string;
+      isUcb: boolean;
+      kseId: number;
+      utid: number | null;
+      ctx: import('../../src/core/types').ExecContext;
+    }
+    const waiters: WaiterInfo[] = [
+      { tag: `10:${kseW1}`, isUcb: false, kseId: kseW1, utid: null, ctx: kernel.threads.getKse(kseW1)!.execContext },
+      { tag: `10:u${utidW}`, isUcb: true, kseId: hostKseId, utid: utidW, ctx: ucb.execContext },
+      { tag: `10:${kseW2}`, isUcb: false, kseId: kseW2, utid: null, ctx: kernel.threads.getKse(kseW2)!.execContext },
+    ];
+    const heldSetOf = (w: WaiterInfo): Set<string> => (w.isUcb ? ucb.heldMutexIds : kernel.threads.getKse(w.kseId)!.heldMutexIds);
+
+    // 依次由当前持锁者释放锁：每次都只能唤醒队首 execTag，其余未轮到者保持 BLOCKED 且 pendingResult 仍为 null
+    const pendingResultOf = (ctx: WaiterInfo['ctx']): number | null | undefined =>
+      ctx.pendingOp && ctx.pendingOp.kind === 'BLOCKING_SYSCALL' ? ctx.pendingOp.pendingResult : undefined;
+    let currentOwnerCtx = ownerExec;
+    let currentOwnerKse = ownerKseId;
+    let currentOwnerUtid: number | null = null;
+    for (let i = 0; i < waiters.length; i += 1) {
+      currentOwnerCtx.currentFunc = 'unlock_mix';
+      currentOwnerCtx.pc = 0;
+      expect(kernel.stepContext(currentOwnerCtx, 10 + i, currentOwnerKse, currentOwnerUtid)).toBe('ADVANCE');
+
+      const target = waiters[i]!;
+      expect(mutex.ownerTag).toBe(target.tag);
+      expect(mutex.state).toBe('HELD');
+      expect(target.ctx.pendingOp).toMatchObject({ syscallName: 'LOCK', pendingResult: 0 });
+      expect(heldSetOf(target).has(mutexId)).toBe(true);
+
+      for (let j = i + 1; j < waiters.length; j += 1) {
+        const later = waiters[j]!;
+        expect(pendingResultOf(later.ctx)).toBeNull();
+        expect(later.isUcb ? ucb.state : kernel.threads.getKse(later.kseId)!.state).toBe('BLOCKED');
+      }
+
+      // 被唤醒者恢复执行：只推进自己的 ExecContext，交付 0 并清除 pendingOp
+      const pcBefore = target.ctx.pc;
+      const status = kernel.stepContext(target.ctx, 20 + i, target.kseId, target.utid);
+      expect(status).toBe('ADVANCE');
+      expect(target.ctx.pc).toBe(pcBefore + 1);
+      expect(target.ctx.pendingOp).toBeNull();
+      if (target.isUcb) {
+        expect(ucb.state).toBe('READY');
+        expect(kernel.threads.getKse(hostKseId)!.blockedOnBehalfOfUtid).toBeNull();
+      }
+      expect(kernel.verify()).toEqual([]);
+
+      currentOwnerCtx = target.ctx;
+      currentOwnerKse = target.kseId;
+      currentOwnerUtid = target.utid;
+    }
+
+    // 最后一名持有者释放后队列清空、锁回到 FREE
+    currentOwnerCtx.currentFunc = 'unlock_mix';
+    currentOwnerCtx.pc = 0;
+    expect(kernel.stepContext(currentOwnerCtx, 40, currentOwnerKse, currentOwnerUtid)).toBe('ADVANCE');
+    expect(mutex.waitQueue).toEqual([]);
+    expect(mutex.state).toBe('FREE');
+    expect(mutex.ownerTag).toBeNull();
+    expect(kernel.verify()).toEqual([]);
+  });
+
+  it('test_io_read_single_kse_exit_keeps_ready_cache_hit_and_anchor_close', () => {
+    /*
+     * 补齐方案 §12.1 `test_kernel_anchor_tag_and_stack_release_guard` 第 ①② 点的真实 IO_READ 跨层链路：
+     * 阻塞 IO_READ 建页缓存（唯一 holder 为 KERNEL:ANCHOR）→ IRQ1 完成置 READY → 发起 KSE 单独退出而同进程其它 KSE 存活
+     * → 兄弟 KSE 再次 IO_READ 命中同一 READY 块（不新分配、不阻塞）→ CLOSE 使 inodeOpenCount 归零触发 closeAnchor 清索引并释放物理块。
+     */
+    const kernel = new Kernel({ cpuCount: 2, totalFrames: 256, backgroundDaemons: false });
+    const pid = 77;
+    kernel.createProcess('cache_proc', pid);
+    kernel.loadScript('rd_cached', [
+      { op: 'OPEN', fileKey: 'kse_shared_cache_file', saveFdAs: 'fd' },
+      { op: 'IO_READ', fdVar: 'fd', size: 4096, saveResultAs: 'n' },
+    ]);
+    kernel.loadScript('close_cached', [{ op: 'CLOSE', fdVar: 'fd' }]);
+
+    const kseA = kernel.createKlt(pid, 'rd_cached');
+    const execA = kernel.threads.getKse(kseA)!.execContext;
+
+    expect(kernel.stepContext(execA, kernel.tick, kseA, null)).toBe('ADVANCE'); // OPEN
+    const fdNum = execA.localVars.get('fd')!;
+    expect(fdNum).toBeGreaterThan(0);
+    expect(kernel.stepContext(execA, kernel.tick, kseA, null)).toBe('BLOCKED'); // IO_READ 阻塞
+
+    const entriesBefore = [...kernel.devices.pageCache.entries()];
+    expect(entriesBefore).toHaveLength(1);
+    const [cacheKey, entryBefore] = entriesBefore[0]!;
+    const cacheBlockId = entryBefore.blockId;
+    const cacheBlock = kernel.memory.getBlock(cacheBlockId)!;
+    expect(cacheBlock.handleHolders).toEqual(new Set(['KERNEL:ANCHOR']));
+    expect(cacheBlock.handleHolders.has(`${pid}:${kseA}`)).toBe(false);
+    expect(cacheBlock.channel).toBe('KERNEL_BUFFER');
+    expect(cacheBlock.isKernelStack).toBe(false);
+
+    for (let i = 0; i < 80 && execA.pc < 2; i += 1) kernel.step(1);
+    expect(execA.pc).toBe(2); // IRQ1 已交付结果并恢复推进
+    expect(execA.localVars.get('n')).toBe(4096);
+    expect(kernel.devices.pageCache.get(cacheKey)!.ready).toBe(true);
+
+    // 在 KSE A 退出前创建同进程兄弟 KSE B（不再调用 kernel.step，确保 B 不被后台调度改变现场）
+    const kseB = kernel.createKlt(pid, 'rd_cached');
+    const execB = kernel.threads.getKse(kseB)!.execContext;
+
+    // 发起分配的 KSE A 单独退出，同进程 KSE B 仍存活，进程未退出
+    kernel.terminateKse(kseA);
+    expect(kernel.threads.getKse(kseA)!.state).toBe('TERMINATED');
+    expect(kernel.threads.getKse(kseB)!.state).not.toBe('TERMINATED');
+    expect(kernel.devices.pageCache.get(cacheKey)).toBeDefined();
+    expect(kernel.memory.getBlock(cacheBlockId)!.freed).toBe(false);
+    expect(kernel.memory.getBlock(cacheBlockId)!.handleHolders).toEqual(new Set(['KERNEL:ANCHOR']));
+
+    // 同进程兄弟 KSE B 再次读取同一逻辑页（pageIdx = readSeq % 512；用公开 nextReadSeq 将读序号推进至 512 使页号回到 0）：
+    // 应直接命中 A 建立的 READY 页缓存（ADVANCE 不阻塞、不新增缓存项、复用同一 cacheBlockId）
+    for (let i = 1; i < 512; i += 1) kernel.devices.nextReadSeq(pid);
+    execB.currentFunc = 'rd_cached';
+    execB.pc = 1;
+    execB.localVars.set('fd', fdNum);
+    const interruptBefore = kernel.getMetricsSnapshot().interruptCount;
+    expect(kernel.stepContext(execB, kernel.tick, kseB, null)).toBe('ADVANCE');
+    expect(execB.localVars.get('n')).toBe(4096);
+    expect(execB.pc).toBe(2);
+    expect(execB.pendingOp).toBeNull();
+    expect(kernel.getMetricsSnapshot().interruptCount).toBe(interruptBefore); // 未触发新磁盘 I/O
+    expect(kernel.devices.pageCache.get(cacheKey)!.blockId).toBe(cacheBlockId);
+    expect(kernel.memory.getBlock(cacheBlockId)!.freed).toBe(false);
+
+    // 关闭 fd 使 inodeOpenCount 归零 -> closeAnchor 先清 pageCache 索引再释放物理块，锚点桶清零
+    execB.currentFunc = 'close_cached';
+    execB.pc = 0;
+    expect(kernel.stepContext(execB, kernel.tick, kseB, null)).toBe('ADVANCE');
+    expect(kernel.devices.inodeOpenCount).toBe(0);
+    expect(kernel.devices.pageCache.size).toBe(0);
+    expect(kernel.memory.getBlock(cacheBlockId)!.freed).toBe(true);
+    expect(kernel.memory.getHolderBlockCount('KERNEL:ANCHOR')).toBe(0);
+    expect(kernel.verify()).toEqual([]);
+  });
+
+  it('test_world_channel_kse_not_scheduled_and_no_debt_pileup', () => {
+    // 方案 §12.1 精确同名用例：S4/S6 世界代表 KSE 全程 BLOCKED/WORLD_CHANNEL、不占核；世界桥救急 compact 不给代表 KSE 记余额但全局总账按 2*movedSlots 增加。
+    for (const sc of ['S4', 'S6'] as const) {
+      const k = new Kernel({ cpuCount: 4, policyGroup: 'G4_OURS', backgroundDaemons: false });
+      k.loadScenario(sc, 2026001);
+      k.step(sc === 'S4' ? 600 : 0);
+      const worldKses = k.threads.allKses().filter((x) => x.worldDriven);
+      expect(worldKses.length).toBeGreaterThan(0);
+      for (let t = 0; t < 120; t += 1) {
+        k.step(1);
+        for (const wk of k.threads.allKses().filter((x) => x.worldDriven)) {
+          expect(wk.state).toBe('BLOCKED');
+          expect(wk.blockReason).toBe('WORLD_CHANNEL');
+          expect(wk.cpuId).toBe(-1); // 从未进入 CPU 运行态、不占核面板运行指示
+        }
+      }
+      expect(k.policy.getEstimateForContext('world_probe_untracked_site', false, false, k.tick).behaviorTag).toBe('BT_UNKNOWN');
+      expect(k.verify()).toEqual([]);
+    }
+
+    // 人为构造同尺寸半满页碎片并压空 FreePool，通过世界桥同款 sysAlloc(..., { skipKseDebtCharge: true }) 触发救急合并腾空
+    const k = new Kernel({ cpuCount: 1, totalFrames: 256, policyGroup: 'G4_OURS', backgroundDaemons: false });
+    k.loadScenario('S6', 7);
+    const channelKse = k.threads.allKses().find((x) => x.worldDriven)!;
+    expect(channelKse).toBeDefined();
+    const allocOpts = { skipKseDebtCharge: true } as const;
+    const makeReq = (sizeBytes: number, site: string) => ({
+      pid: channelKse.pid,
+      kseId: channelKse.kseId,
+      creatorUtid: null,
+      sizeBytes,
+      isShared: false,
+      isKernelOwned: false,
+      isKernelStack: false,
+      channel: 'BUSINESS' as const,
+      allocSiteId: site,
+      anchor: null,
+      tick: k.tick,
+    });
+
+    const seedIds: number[] = [];
+    for (let i = 0; i < 64; i += 1) {
+      const out = k.memory.sysAlloc(makeReq(512, 'world_compact_seed'), allocOpts);
+      expect(out.ok).toBe(true);
+      seedIds.push(out.blockId);
+    }
+    // 隔一个释放一半槽位，制造多张可合并的半满页
+    for (let i = 0; i < seedIds.length; i += 2) {
+      k.memory.sysFree(channelKse.pid, channelKse.kseId, null, seedIds[i]!, k.tick);
+    }
+    // 独占大片块耗尽公共 FreePool 使后续申请必然进入缺片救急链
+    let guard = 0;
+    while (k.memory.getFreePoolFrames() >= 8 && guard < 512) {
+      guard += 1;
+      k.memory.sysAlloc(makeReq(32768, 'world_pool_drain'), allocOpts);
+    }
+    guard = 0;
+    while (k.memory.getFreePoolFrames() > 0 && guard < 64) {
+      guard += 1;
+      k.memory.sysAlloc(makeReq(4096, 'world_pool_drain_4k'), allocOpts);
+    }
+    expect(k.memory.getFreePoolFrames()).toBe(0);
+
+    const m0 = k.memory.getMetricsSnapshot();
+    const debtTotal0 = k.kernelDebtTicksTotal;
+    const kseDebt0 = channelKse.kernelDebtTicks;
+    for (let attempt = 0; attempt < 8 && k.memory.getMetricsSnapshot().movedSlots === m0.movedSlots; attempt += 1) {
+      k.memory.sysAlloc(makeReq(512, 'world_compact_seed'), allocOpts);
+    }
+    const m1 = k.memory.getMetricsSnapshot();
+    const movedDelta = m1.movedSlots - m0.movedSlots;
+    expect(movedDelta).toBeGreaterThan(0);
+    expect(m1.compactCpuTicksSpent - m0.compactCpuTicksSpent).toBe(2 * movedDelta);
+    expect(channelKse.kernelDebtTicks - kseDebt0).toBe(0); // 代表 KSE 的 kernelDebtTicks 增量严格为 0
+    expect(k.kernelDebtTicksTotal - debtTotal0).toBe(2 * movedDelta); // 全局总账如实承担 2*movedSlots 成本
+    expect(k.verify()).toEqual([]);
+  }, 120000);
+
+  it('test_scenarios_all_groups_matrix', () => {
+    // 方案 §12.1 精确同名用例：S1~S6 与 H-S1/H-S2 在 G1/G2/G3/G6/G4 下全部跑完且无异常、无不变量违例。
+    const scenarios: ScenarioId[] = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'H-S1', 'H-S2'];
+    const groups = ['G1_FF', 'G2_BF', 'G3_FQ', 'G6_SITE_ONLY', 'G4_OURS'];
+    for (const scenarioId of scenarios) {
+      for (const groupId of groups) {
+        const r = runBatch({ groupId, scenarioId, seed: 2026001, ticks: 800 });
+        expect(r.invariantErrors, `${scenarioId}×${groupId} 不变量违例`).toEqual([]);
+        expect(r.metrics.durationTicks).toBe(800);
+        expect(r.fingerprint).toMatch(/^[0-9a-f]{16}$/);
+      }
+    }
+  }, 180000);
 });

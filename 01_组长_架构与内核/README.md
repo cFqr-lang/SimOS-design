@@ -48,7 +48,7 @@
 3. **不要手工把各成员目录覆盖拷贝回 01**：手工覆盖会制造重复源码副本。需要合并为方案 §9.2 单树时，统一由根 `scripts/merge_mirror.mjs`（或 `pack_desktop.mjs`）把根壳层与 01–04 的模块子目录合并到系统临时目录，自动归一跨包 import、HTML 与 Vite/TS 配置，全程不改动四个成员源码目录。
 4. **跨组审查问题统一走工单**：01 已把审查发现的非 01 边界问题整理到 [docs/跨组整改工单-2026-12-28.md](docs/跨组整改工单-2026-12-28.md)（含方案依据、实测证据、建议补丁与验收标准），各负责人只改自己编号目录内文件后由 01 跑门禁合并。
 
-当前已实测（无需合并、原地执行）：四步门禁全绿（边界 AST 覆盖 01–04 四包共 48 个 `src` 源文件、跨包 `tsc` 零报错、Vitest 12 个测试文件 **112/112** 通过、`vite build` 成功），跨机自检指纹固定为 `ec2273ec79bb3880` / `88bd4037b245a1eb` / `bb5724e3b9ba5c07`（三组种子 99/100/101 各 10000 tick）。注：本开发机当前 Node 为 `v22.23.4` 实测全绿，方案 §9.1 与 CI/Docker 正式标准环境为 **Node 24 LTS**（`engines.node >=24.0.0`），跨机验收请以 Node 24 或打包好的 `.exe` 为准。
+当前已实测（无需合并、原地执行）：四步门禁全绿（边界 AST 覆盖 01–04 四包共 48 个 `src` 源文件、跨包 `tsc` 零报错、Vitest 12 个测试文件 **126/126** 通过、`vite build` 成功），方案 §12.1 点名 50 个测试用例精确同名覆盖率 **50/50**，跨机自检指纹固定为 `ec2273ec79bb3880` / `56c8071ae7d86ff6` / `9643c1083abae8d4`（三组种子 99/100/101 各 10000 tick；100/101 因 03 修复 §6.2 `+25` 聚簇加分死分支后基准已更新，独立多次运行完全一致）。注：本开发机当前 Node 为 `v22.23.4` 实测全绿，方案 §9.1 与 CI/Docker 正式标准环境为 **Node 24 LTS**（`engines.node >=24.0.0`），跨机验收请以 Node 24 或打包好的 `.exe` 为准。
 
 ---
 
@@ -87,7 +87,7 @@ node .\scripts\check_boundaries.mjs   # 或 npm run check:boundary
 # ③ TypeScript 严格类型检查（根 tsconfig 覆盖根 scripts 与四包，不产出文件）
 npx tsc -p .\tsconfig.json --noEmit   # 或 npm run typecheck
 
-# ④ 运行 01–04 四包全部集成/契约/边界/打包/专项测试（当前 12 文件 112 用例）
+# ④ 运行 01–04 四包全部集成/契约/边界/打包/专项测试（当前 12 文件 126 用例）
 npm test
 
 # ⑤ Vite 生产构建（根入口 HTML 引用 04 的 src/ui，输出到根 dist/）
@@ -142,7 +142,7 @@ npm start                            # 或 npm run electron:dev / node .\scripts
 - `start` / `electron:dev`：`node scripts/dev-electron.mjs`（本地 Electron 桌面窗口开发模式）
 - `dev`：根 `vite` 开发服务器（浏览器预览）；`build`：`vite build`（输出根 `dist/`）；`preview`：`vite preview`
 - `verify`：`node scripts/verify.mjs`（四步门禁）
-- `test`：`vitest run --root .` 加四个工作包的 `tests` 目录（当前 12 个测试文件 112 用例）
+- `test`：`vitest run --root .` 加四个工作包的 `tests` 目录（当前 12 个测试文件 126 用例）
 - `typecheck`：`tsc -p tsconfig.json --noEmit`
 - `check:boundary` / `selfcheck`：调用根 `scripts/` 下对应脚本
 - `exp`：`tsx 04_成员_设备世界与可视化/tools/run_experiments.ts`

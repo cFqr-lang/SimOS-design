@@ -2,7 +2,8 @@ import { describe, expect, test } from 'vitest';
 import { mulberry32, mixLogicalSeed } from '../../src/core/prng';
 import { Kernel } from '../../src/core/kernel';
 import { computeRunFingerprint } from '../../src/world/fingerprint';
-import { runBatch, computeKernelFingerprint } from '../../src/world/batch_entry';
+import { runBatch, runExperimentJob, computeKernelFingerprint, type ExperimentJobInput } from '../../src/world/batch_entry';
+import { serializeRawRunsCsv, sortExperimentRows } from '../../../04_成员_设备世界与可视化/tools/experiment_matrix';
 
 function fpOf(kernel: Kernel): string {
   return computeRunFingerprint({
@@ -84,5 +85,46 @@ describe('确定性运行', () => {
     ka.reset();
     ka.step(10000);
     expect(fpOf(ka)).toBe(expected);
+  }, 120000);
+
+  test('test_determinism_multi_instance_and_parallel_order', () => {
+    // 方案 §12.1 精确同名用例：同种子重复、1x/5x 步长、双实例交替指纹一致 + 模拟 worker 乱序完成排序后 CSV 逐字节一致。
+    const repeatA = runBatch({ seed: 4242, ticks: 2000, scenarioId: 'S2', groupId: 'G4_OURS' });
+    const repeatB = runBatch({ seed: 4242, ticks: 2000, scenarioId: 'S2', groupId: 'G4_OURS' });
+    expect(repeatA.fingerprint).toBe(repeatB.fingerprint);
+
+    const base = { rootSeed: 4242, cpuCount: 4, policyGroup: 'G4_OURS', scenarioId: 'S1' as const, backgroundDaemons: true };
+    const k1 = new Kernel(base);
+    for (let i = 0; i < 1500; i += 1) k1.step(1);
+    const k5 = new Kernel(base);
+    for (let i = 0; i < 300; i += 1) k5.step(5);
+    const ka = new Kernel(base);
+    const kb = new Kernel({ ...base });
+    for (let r = 0; r < 150; r += 1) {
+      ka.step(10);
+      kb.step(10);
+    }
+    const expectedFp = fpOf(k1);
+    expect(fpOf(k5)).toBe(expectedFp);
+    expect(fpOf(ka)).toBe(expectedFp);
+    expect(fpOf(kb)).toBe(expectedFp);
+
+    // 任务清单刻意与规范排序顺序不同，再按“后提交先完成”的乱序收集结果
+    const jobs: ExperimentJobInput[] = [
+      { groupId: 'G4_OURS', scenarioId: 'S3', seed: 2026002, ticks: 600 },
+      { groupId: 'G1_FF', scenarioId: 'S1', seed: 2026001, ticks: 600 },
+      { groupId: 'G2_BF', scenarioId: 'S2', seed: 2026003, ticks: 600 },
+      { groupId: 'G4_OURS', scenarioId: 'S1', seed: 2026001, ticks: 600 },
+    ];
+    const serialRows = jobs.map((j) => runExperimentJob(j));
+    // 模拟 worker 并行完成顺序与提交顺序相反（乱序到达主线程）
+    const outOfOrderCompleted = [...jobs].reverse().map((j) => runExperimentJob(j));
+    const sortedSerialCsv = serializeRawRunsCsv(sortExperimentRows(serialRows));
+    const sortedParallelCsv = serializeRawRunsCsv(sortExperimentRows(outOfOrderCompleted));
+    // serializeRawRunsCsv 内部同样会按规范排序；确认到达行顺序确与串行顺序不同且最终 CSV 逐字节一致
+    expect(outOfOrderCompleted).toEqual([...serialRows].reverse());
+    expect(sortedParallelCsv).toBe(sortedSerialCsv);
+    expect(serializeRawRunsCsv(outOfOrderCompleted)).toBe(serializeRawRunsCsv(serialRows)); // 直接序列化乱序完成行亦一致
+    expect(sortedParallelCsv.trimEnd().split('\n')).toHaveLength(jobs.length + 1);
   }, 120000);
 });
