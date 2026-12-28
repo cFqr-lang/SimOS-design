@@ -306,9 +306,10 @@ export class WorkbenchView {
 
   // 进程树与 CPU 卡片缓存，以及寿命上下文下拉框签名缓存。
   private procGroups = new Map<number, ProcGroupRefs>();
-  private cpuCards = new Map<number, { root: HTMLDivElement; head: HTMLDivElement; sub: HTMLDivElement; debt: HTMLDivElement }>();
+  private cpuCards = new Map<number, { root: HTMLDivElement; headLeft: HTMLSpanElement; headRight: HTMLSpanElement; sub: HTMLDivElement; debt: HTMLDivElement }>();
   private selectedLifeSite = '__latest__';
   private lifeOptionSig = '';
+  private decisionListSig = '';
   private lifeZoneLegendSig = '';
   // 局部提示条定时器与快进任务互斥标志。
   private cfgToastTimer: number | undefined;
@@ -1231,23 +1232,29 @@ export class WorkbenchView {
       let card = this.cpuCards.get(slot.cpuId);
       // 首次见到该核号时创建卡片骨架并缓存引用，后续帧直接复用。
       if (!card) {
+        // 卡片骨架只创建一次：标题内左右两个 span 固定保留复用，后续只改文字不重建节点
         const root = el('div', 'cpu-card');
         const head = el('div', 'cpu-card-head');
+        const headLeft = el('span', '', `核${slot.cpuId}`);
+        const headRight = el('span', '', '');
+        head.append(headLeft, headRight);
         const sub = el('div', 'cpu-card-sub');
         const debt = el('div', 'cpu-debt-text');
         root.append(head, sub, debt);
+        root.dataset.cpuId = String(slot.cpuId);
         host.appendChild(root);
-        card = { root, head, sub, debt };
+        card = { root, headLeft, headRight, sub, debt };
         this.cpuCards.set(slot.cpuId, card);
       }
       const kse = slot.kseId !== null ? kseMap.get(slot.kseId) : undefined;
       const idle = !kse || kse.state !== 'RUNNING';
-      // 卡片样式状态：空闲加 is-idle，有内核债务（欠账）加 is-debt。
-      card.root.className = `cpu-card${idle ? ' is-idle' : ''}${kse && kse.kernelDebtTicks > 0 ? ' is-debt' : ''}`;
-      card.root.dataset.cpuId = String(slot.cpuId);
-      card.head.textContent = '';
-      card.head.appendChild(el('span', '', `核${slot.cpuId}`));
-      card.head.appendChild(el('span', idle ? 'muted' : '', idle ? '空闲' : slot.label));
+      // 卡片样式状态只在字符串变化时写入，避免每帧触发无意义的属性突变与样式重算
+      const nextClass = `cpu-card${idle ? ' is-idle' : ''}${kse && kse.kernelDebtTicks > 0 ? ' is-debt' : ''}`;
+      if (card.root.className !== nextClass) card.root.className = nextClass;
+      const nextRightClass = idle ? 'muted' : '';
+      if (card.headRight.className !== nextRightClass) card.headRight.className = nextRightClass;
+      setText(card.headLeft, `核${slot.cpuId}`);
+      setText(card.headRight, idle ? '空闲' : slot.label);
       setText(card.sub, idle
         ? '空闲 IDLE'
         : `PID ${kse.pid} · ${kse.model}${kse.worldDriven ? ' · 世界通道' : ''}`);
@@ -1515,6 +1522,12 @@ export class WorkbenchView {
       item.appendChild(el('div', 'decision-text', row.reasonText || row.reasonCode));
       frag.appendChild(item);
     }
+    // 先按内容签名去重：最近 30 条决策未变化时不重建 DOM，避免列表高频闪烁和滚动跳动
+    const sig = rows.length === 0
+      ? '__empty__'
+      : rows.map((r) => `${r.tick}:${r.pid}:${r.reasonCode}:${r.zoneId}:${r.reasonText}`).join('|');
+    if (sig === this.decisionListSig) return;
+    this.decisionListSig = sig;
     if (rows.length === 0) frag.appendChild(el('div', 'tree-empty', '尚无分配决策（运行或单步后实时更新）'));
     host.replaceChildren(frag);
   }
