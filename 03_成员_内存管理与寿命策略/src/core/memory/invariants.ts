@@ -5,7 +5,7 @@
 // 仅导入类型与页表工具函数：自检器只读外部账本并返回错误文本数组，绝不修改被检对象状态。
 import type {
   BlockRecord, PageTableEntry, ProcessPageTableHandle, SlabPageInfo, ZoneId,
-} from '../types';
+} from '../../../../01_组长_架构与内核/src/core/types';
 import type { PoolMode } from './pool';
 import {
   countBitmapBits, isBitmapBitSet, PRIVATE_VPN_MAX, PRIVATE_VPN_MIN, type MappingTable,

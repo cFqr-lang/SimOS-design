@@ -1,6 +1,6 @@
 /** 三分类先验收缩、超龄两桶共享退避与寿命档推断纯函数（设计 §5.3.2、§5.3.3）。 */
 // 仅导入类型定义：推断器是纯函数模块，不持有可变状态、不直接监听事件。
-import type { BehaviorTag, LifecycleEstimate, LifeClass } from '../types';
+import type { BehaviorTag, LifecycleEstimate, LifeClass } from '../../../../01_组长_架构与内核/src/core/types';
 
 // 滑窗固定 32 个槽位：足够平滑短期波动又能在一个业务相位切换后快速淘汰旧分布。
 export const WINDOW_N = 32;

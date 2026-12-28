@@ -1,4 +1,4 @@
-import { computeSelfcheckLines } from '../world/selfcheck';
+import { computeSelfcheckLines } from '../../../01_组长_架构与内核/src/world/selfcheck';
 import {
   mustEl, setText, setWidthPercent, showGlobalToast, showNativeDialog,
 } from './native_api';

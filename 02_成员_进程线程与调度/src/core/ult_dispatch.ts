@@ -5,7 +5,7 @@
  *  - LWP（M:N）：UCB 静态绑定在 LWP 载体 KSE（boundKseId 永不迁移），绑定 LWP 阻塞只连带停滞绑定它的 UCB；
  *  - Fiber：永不定时抢占、0 用户栈，仅主动 YIELD、阻塞或终止才切换。
  */
-import type { KSE, UCB } from './types';
+import type { KSE, UCB } from '../../../01_组长_架构与内核/src/core/types';
 
 // ULT 用户级子时间片固定为 5 tick（方案 §3.2.1）：在单个宿主 KSE 的内核时间片内做轻量轮转，不触发内核上下文切换。
 export const ULT_SUB_QUANTUM_TICKS = 5;

@@ -3,7 +3,7 @@
  * 具体实现拆分在 ./memory/ 目录下，此处统一导出 MemoryManager 门面与兼容类型别名。
  */
 // 仅引入渲染快照与指标快照类型，门面文件本身不产生任何运行时依赖副作用。
-import type { MemoryRenderSnapshot, MetricsSnapshot } from './types';
+import type { MemoryRenderSnapshot, MetricsSnapshot } from '../../../01_组长_架构与内核/src/core/types';
 
 // 统一从拆分后的实现文件转发内存管理器类与业务用户块判定函数，保持外部导入路径稳定。
 export { MemoryManager, isBusinessUserBlock } from './memory/manager';
@@ -12,7 +12,7 @@ export type { PoolMode } from './memory/pool';
 // 转发标准页式地址翻译纯函数，方便测试与调试直接按 MMU 公式核对映射。
 export { translateVirtualAddress } from './memory/pagetable';
 // 类型转发与上面值转发分开声明，避免类型在编译后被误当作运行时值导出。
-export type { MemoryRenderSnapshot, MetricsSnapshot } from './types';
+export type { MemoryRenderSnapshot, MetricsSnapshot } from '../../../01_组长_架构与内核/src/core/types';
 
 /** 兼容旧内存快照类型别名（含公共空闲片数、当前 tick 与物理片归属数组）。 */
 // 在渲染快照基础上冗余附带当前时钟与归属数组副本，兼容旧版界面直接读取整型归属编码的写法。

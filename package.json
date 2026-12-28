@@ -4,21 +4,22 @@
   "private": true,
   "type": "module",
   "description": "SimOS 可视化交互式操作系统仿真软件（Electron + TypeScript）",
-  "main": "electron/main.cjs",
+  "main": "01_组长_架构与内核/electron/main.cjs",
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "check:boundary": "node scripts/check_boundaries.mjs",
-    "exp": "tsx tools/run_experiments.ts",
-    "electron:dev": "node scripts/dev-electron.mjs",
-    "pack:win": "npm run build && electron-builder --win",
-    "pack:mac": "npm run build && electron-builder --mac",
-    "verify": "npm run check:boundary && npm run typecheck && npm run test && npm run build"
+    "dev": "vite --config 01_组长_架构与内核/vite.config.ts",
+    "build": "vite build --config 01_组长_架构与内核/vite.config.ts",
+    "typecheck": "tsc -p 01_组长_架构与内核/tsconfig.json --noEmit",
+    "test": "vitest run --root . 01_组长_架构与内核/tests 02_成员_进程线程与调度/tests 03_成员_内存管理与寿命策略/tests 04_成员_设备世界与可视化/tests",
+    "check:boundary": "node 01_组长_架构与内核/scripts/check_boundaries.mjs",
+    "selfcheck": "tsx 01_组长_架构与内核/scripts/selfcheck.ts",
+    "exp": "tsx 04_成员_设备世界与可视化/tools/run_experiments.ts",
+    "electron:dev": "node 01_组长_架构与内核/scripts/dev-electron.mjs",
+    "pack:win": "node SimOS运行版/rebuild.mjs",
+    "pack:mac": "electron-builder --mac --config 01_组长_架构与内核/electron-builder.yml",
+    "verify": "node 01_组长_架构与内核/scripts/verify.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",

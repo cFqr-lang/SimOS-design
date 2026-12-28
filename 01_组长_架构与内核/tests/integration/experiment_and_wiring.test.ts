@@ -12,8 +12,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Kernel } from '../../src/core/kernel';
 import type { KernelAllocRequest, KernelOptions, MonitorEvent, SlabPageInfo } from '../../src/core/types';
 import { runBatch, runExperimentJob, type ExperimentJobInput } from '../../src/world/batch_entry';
-import { buildScenarioPlan } from '../../src/world/scenarios';
-import { SITE_S2_FAST, SITE_S2_SLOW, SITE_S6_BIZ } from '../../src/world/templates';
+import { buildScenarioPlan } from '../../../04_成员_设备世界与可视化/src/world/scenarios';
+import { SITE_S2_FAST, SITE_S2_SLOW, SITE_S6_BIZ } from '../../../04_成员_设备世界与可视化/src/world/templates';
 import {
   computeSelfcheckLines,
   formatSelfcheckLine,
@@ -21,9 +21,9 @@ import {
   SELFcheck_SEEDS,
   SELFcheck_TICKS,
 } from '../../src/world/selfcheck';
-import { decideOracleAllocation } from '../../tools/oracle_policy';
-import { createG5AllocationOverride, inferOracleLifeClass } from '../../tools/g5_bridge';
-import { pickBestFitPage, pickG6Page, isPageCompatibleForRequest } from '../../src/core/memory/slab';
+import { decideOracleAllocation } from '../../../03_成员_内存管理与寿命策略/tools/oracle_policy';
+import { createG5AllocationOverride, inferOracleLifeClass } from '../../../03_成员_内存管理与寿命策略/tools/g5_bridge';
+import { pickBestFitPage, pickG6Page, isPageCompatibleForRequest } from '../../../03_成员_内存管理与寿命策略/src/core/memory/slab';
 import {
   buildMatrixJobs,
   buildSummaryCsv,
@@ -33,8 +33,8 @@ import {
   serializeRawRunsCsv,
   sortExperimentRows,
   type SummaryReportMeta,
-} from '../../tools/experiment_matrix';
-import { runJobsWithPool, runExperimentCli } from '../../tools/run_experiments';
+} from '../../../04_成员_设备世界与可视化/tools/experiment_matrix';
+import { runJobsWithPool, runExperimentCli } from '../../../04_成员_设备世界与可视化/tools/run_experiments';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DIR_01 = path.resolve(TEST_DIR, '../..');

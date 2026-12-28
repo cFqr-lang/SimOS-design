@@ -3,7 +3,7 @@
  * 只读 SlabPageInfo 公开字段，绝不引用页对象上不存在的 mappingScope。
  */
 // 类型与常量分离导入：本文件全部为纯函数选页规则，不直接触碰物理池或页表全局状态。
-import type { KernelAllocRequest, LifeClass, PageKind, SlabPageInfo } from '../types';
+import type { KernelAllocRequest, LifeClass, PageKind, SlabPageInfo } from '../../../../01_组长_架构与内核/src/core/types';
 import { PAGE_SIZE, SLOT_SIZES } from './zone';
 
 // 将申请字节数向上归到最小可容纳的槽尺寸档，减少槽内尺寸取整浪费（如 65B 归 128B 档而非 256B）。

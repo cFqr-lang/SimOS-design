@@ -10,6 +10,20 @@
     "types": ["node", "vitest/globals"],
     "lib": ["ES2022", "DOM"]
   },
-  "include": ["src/**/*.ts", "scripts/**/*.ts", "tools/**/*.ts", "tests/**/*.ts"],
+  "include": [
+    "src/**/*.ts",
+    "scripts/**/*.ts",
+    "tools/**/*.ts",
+    "tests/**/*.ts",
+    "../02_成员_进程线程与调度/src/**/*.ts",
+    "../02_成员_进程线程与调度/tests/**/*.ts",
+    "../03_成员_内存管理与寿命策略/src/**/*.ts",
+    "../03_成员_内存管理与寿命策略/tests/**/*.ts",
+    "../03_成员_内存管理与寿命策略/tools/**/*.ts",
+    "../04_成员_设备世界与可视化/src/**/*.ts",
+    "../04_成员_设备世界与可视化/tests/**/*.ts",
+    "../04_成员_设备世界与可视化/tools/**/*.ts",
+    "../04_成员_设备世界与可视化/scripts/**/*.ts"
+  ],
   "exclude": ["node_modules", "dist", "release"]
 }

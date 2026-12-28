@@ -27,8 +27,8 @@ for (const d of DIRS_01_04) {
   }
 }
 
-// 固定使用纯英文临时路径，避免打包工具在非 ASCII 路径下出现兼容问题
-const BUILD_ROOT = path.resolve(os.tmpdir(), 'simos-standalone-build');
+// 每次运行使用唯一的纯英文临时目录名（含进程号），避免旧句柄/杀软扫描锁住固定目录名导致 EPERM
+const BUILD_ROOT = path.resolve(os.tmpdir(), `simos-standalone-build-${process.pid}`);
 const TMP_ROOT = path.resolve(os.tmpdir());
 if (!BUILD_ROOT.startsWith(TMP_ROOT + path.sep) || BUILD_ROOT === TMP_ROOT) {
   throw new Error('临时构建路径校验失败：' + BUILD_ROOT);
@@ -38,7 +38,22 @@ const require = createRequire(path.join(REPO_ROOT, 'package.json'));
 
 function cleanBuildRoot() {
   if (!fs.existsSync(BUILD_ROOT)) return;
-  fs.rmSync(BUILD_ROOT, { recursive: true, force: true, maxRetries: 3 });
+  // 先不跟随地遍历并 unlink 所有符号链接/junction（只删链接本身，绝不触碰仓库真实 node_modules），
+  // 再删除普通目录与文件，避免 Windows 递归删除含 junction 的目录触发 EPERM 权限异常。
+  const unlinkLinks = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      let st;
+      try { st = fs.lstatSync(p); } catch { continue; }
+      if (st.isSymbolicLink()) {
+        try { fs.unlinkSync(p); } catch {}
+      } else if (st.isDirectory()) {
+        unlinkLinks(p);
+      }
+    }
+  };
+  unlinkLinks(BUILD_ROOT);
+  fs.rmSync(BUILD_ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
 }
 
 function runStep(title, cmd, args, cwd) {
@@ -90,6 +105,29 @@ async function main() {
       }
       console.log(`已合并 ${path.basename(memberDir)}`);
     }
+
+    // 2.5 仓库源码采用四目录直连跨包 import；合并成单一镜像树后把这些跨包路径归一为镜像内相对路径。
+    const walkTs = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const p = path.join(dir, entry.name);
+      return entry.isDirectory() ? walkTs(p) : (p.endsWith('.ts') ? [p] : []);
+    });
+    for (const file of walkTs(appDir)) {
+      const canonDir = path.posix.dirname(path.relative(appDir, file).split(path.sep).join('/'));
+      const src = fs.readFileSync(file, 'utf8');
+      const next = src.replace(
+        /(['"])((?:\.\.\/)+0[1-4]_[^'"]+\/((?:src|tools|tests|scripts|experiments)\/[^'"]+))\1/g,
+        (_m, quote, _spec, targetCanonical) => {
+          let rel = path.posix.relative(canonDir, targetCanonical);
+          if (!rel.startsWith('.')) rel = './' + rel;
+          return `${quote}${rel}${quote}`;
+        },
+      );
+      if (next !== src) fs.writeFileSync(file, next, 'utf8');
+    }
+    // 同步把入口 HTML 中对 04 UI 的跨包引用归一为单树内路径。
+    const htmlPath = path.join(appDir, 'index.html');
+    const htmlSrc = fs.readFileSync(htmlPath, 'utf8');
+    fs.writeFileSync(htmlPath, htmlSrc.replace(/src="(?:\.\.\/)+0[1-4]_[^"]+\/src\/ui\/main\.ts"/, 'src="/src/ui/main.ts"'), 'utf8');
 
     // 临时工程描述文件仅写在临时构建目录（依赖全由外部 node_modules 提供，不打包进安装包）
     fs.writeFileSync(

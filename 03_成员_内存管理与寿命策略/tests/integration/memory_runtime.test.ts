@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { MemoryManager } from '../../src/core/memory';
-import { NaturalFreeTable } from '../../src/core/runtime/natural_free';
+import { NaturalFreeTable } from '../../../04_成员_设备世界与可视化/src/core/runtime/natural_free';
 
 function request(pid: number, tick: number, sizeBytes: number) {
   return {

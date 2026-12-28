@@ -1,6 +1,6 @@
 /** 内核生命周期追踪器：只消费已发生的 MonitorEvent，维护进程客观观测画像（设计 §5.2）。 */
 // 生命周期追踪器类型导入：本模块只维护“过去与现在已经发生”的系统观测指标，绝不接触未来真值。
-import type { BehaviorTag, MonitorEvent, ProcessRole, ThreadModel } from '../types';
+import type { BehaviorTag, MonitorEvent, ProcessRole, ThreadModel } from '../../../../01_组长_架构与内核/src/core/types';
 
 // 进程级可观测画像：所有字段均可由进程执行、系统调用、调度统计与文件描述符事件直接观测得出。
 export interface ObservedProcessProfile {

@@ -1,6 +1,6 @@
-import { Kernel } from '../core/kernel';
-import type { MetricsSnapshot } from '../core/types';
-import { UI_POLICY_GROUP_IDS, getPolicyPreset } from '../core/policy';
+import { Kernel } from '../../../01_组长_架构与内核/src/core/kernel';
+import type { MetricsSnapshot } from '../../../01_组长_架构与内核/src/core/types';
+import { UI_POLICY_GROUP_IDS, getPolicyPreset } from '../../../03_成员_内存管理与寿命策略/src/core/policy';
 import { SCENARIO_IDS } from '../world/scenario_types';
 import type { ScenarioId } from '../world/scenario_types';
 import { buildScenarioPlan, getScenarioName } from '../world/scenarios';
@@ -46,19 +46,33 @@ const SAMPLE_STEP = 25;
 const MAX_SAMPLES = 1000;
 
 // 对比表 12 行指标定义：每行声明取值函数、左/右显示格式化函数以及差值（右-左）格式化函数
+// 百分比类千分比字段的差值格式化：+0.00 个百分点（避免与整数差值混淆）
+const permilleDiff = (d: number): string => `${d >= 0 ? '+' : ''}${(d / 10).toFixed(2)} 个百分点`;
+const permilleFmt = (v: number): string => `${(v / 10).toFixed(1)}% (${Math.round(v)}‰)`;
+
+// 实时对比表指标全集（20 项，全部取自 MetricsSnapshot 真实字段；行 ID v3-row-<key> 与导出 CSV 同步生成）
+// 标签后缀标明方向：↑ 越高越好、↓ 越低越好；切换对照组时按左/右所属指标理解，不单凭方向判定优劣。
 const METRIC_ROWS: readonly MetricRowDef[] = [
-  { key: 'freePoolFrames', label: 'FreePool 剩余片', value: (m, free) => free || m.freePoolFrames, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'admissionRatePermille', label: '准入率（admissionRatePermille）', value: (m) => m.admissionRatePermille, format: (v) => `${(v / 10).toFixed(1)}% (${Math.round(v)}‰)`, formatDiff: (d) => `${d >= 0 ? '+' : ''}${(d / 10).toFixed(2)} 个百分点` },
-  { key: 'blocksFreedCount', label: '正常释放块数（blocksFreedCount）', value: (m) => m.blocksFreedCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'completedTaskCount', label: '完成任务数 / 完成批次', value: (m) => m.completedTaskCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'retainedPagePermille', label: '半满滞留页比例（retainedPagePermille）', value: (m) => m.retainedPagePermille, format: (v) => `${(v / 10).toFixed(1)}% (${Math.round(v)}‰)`, formatDiff: (d) => `${d >= 0 ? '+' : ''}${(d / 10).toFixed(2)} 个百分点` },
-  { key: 'meanStrandedBytes', label: '平均滞留字节（meanStrandedBytes）', value: (m) => m.meanStrandedBytes, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(Math.round(d)) },
-  { key: 'oomRejectCount', label: '累计 OOM 拒绝（oomRejectCount）', value: (m) => m.oomRejectCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'slabPagesRecycled', label: 'Slab 整片归还次数（slabPagesRecycled）', value: (m) => m.slabPagesRecycled, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'contextSwitchCount', label: '内核切换次数（contextSwitchCount）', value: (m) => m.contextSwitchCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'ultSwitchCount', label: '用户态切换次数（ultSwitchCount）', value: (m) => m.ultSwitchCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'compactCpuTicksSpent', label: '整理 CPU 成本（compactCpuTicksSpent）', value: (m) => m.compactCpuTicksSpent, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
-  { key: 'initialStarveCount', label: '初始饥饿次数（initialStarveCount）', value: (m) => m.initialStarveCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'freePoolFrames', label: 'FreePool 剩余片（瞬时）', value: (m, free) => free || m.freePoolFrames, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'avgFreePoolPermille', label: '时间平均 FreePool 水位（越高空闲余量越足 ↑）', value: (m) => m.avgFreePoolPermille, format: permilleFmt, formatDiff: permilleDiff },
+  { key: 'poolEmptyTimePermille', label: '公共池耗尽时间占比（越低越不缺片 ↓）', value: (m) => m.poolEmptyTimePermille, format: permilleFmt, formatDiff: permilleDiff },
+  { key: 'admissionRatePermille', label: '准入率 admissionRatePermille（越高越好 ↑）', value: (m) => m.admissionRatePermille, format: permilleFmt, formatDiff: permilleDiff },
+  { key: 'initialStarveCount', label: '初始饥饿次数 initialStarveCount（越低越好 ↓）', value: (m) => m.initialStarveCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'oomRejectCount', label: '累计 OOM 拒绝 oomRejectCount（越低越好 ↓）', value: (m) => m.oomRejectCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'blocksFreedCount', label: '正常释放块数 blocksFreedCount（配对吞吐基准）', value: (m) => m.blocksFreedCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'completedTaskCount', label: '完成任务数 / 完成批次（配对吞吐基准）', value: (m) => m.completedTaskCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'retainedPagePermille', label: '半满滞留页比例 retainedPagePermille（越低越好 ↓）', value: (m) => m.retainedPagePermille, format: permilleFmt, formatDiff: permilleDiff },
+  { key: 'meanStrandedBytes', label: '时间平均滞留字节 meanStrandedBytes（越低越好 ↓）', value: (m) => m.meanStrandedBytes, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(Math.round(d)) },
+  { key: 'strandedWastePermille', label: '时间平均滞留浪费占比 strandedWastePermille（↓）', value: (m) => m.strandedWastePermille, format: permilleFmt, formatDiff: permilleDiff },
+  { key: 'sizeRoundingWasteBytes', label: '期末尺寸档取整浪费字节（越低越好 ↓）', value: (m) => m.sizeRoundingWasteBytes, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(Math.round(d)) },
+  { key: 'strandedByteTicksPerFreedBlock', label: '单位释放块滞留代价（字节·tick，越低越好 ↓）', value: (m) => m.strandedByteTicksPerFreedBlock, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(Math.round(d)) },
+  { key: 'slabPagesRecycled', label: 'Slab 整片归还次数 slabPagesRecycled（周转，越高越好 ↑）', value: (m) => m.slabPagesRecycled, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'pageRecycleCount', label: '物理片归还公共池次数 pageRecycleCount', value: (m) => m.pageRecycleCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'movedSlots', label: '合并腾空搬移槽数 movedSlots（搬移越少越省 ↓）', value: (m) => m.movedSlots, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'compactCpuTicksSpent', label: '整理 CPU 成本 compactCpuTicksSpent（↓）', value: (m) => m.compactCpuTicksSpent, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'contextSwitchCount', label: '内核切换次数 contextSwitchCount', value: (m) => m.contextSwitchCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'ultSwitchCount', label: '用户态切换次数 ultSwitchCount', value: (m) => m.ultSwitchCount, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
+  { key: 'spawnPendingAtEnd', label: '期末未派生完成请求数 spawnPendingAtEnd（↓）', value: (m) => m.spawnPendingAtEnd, format: (v) => String(Math.round(v)), formatDiff: (d) => signedInt(d) },
 ];
 
 // 带符号整数格式化：先四舍五入消除浮点尾差，正数补 + 号，负数与 0 直接转字符串
@@ -214,7 +228,7 @@ export class CompareView {
     this.reloadCompare(true);
   }
 
-  // 按 METRIC_ROWS 一次性创建对比表的 12 行骨架，缓存四个数据单元格节点以便后续只改文本不重排 DOM
+  // 按 METRIC_ROWS 一次性创建对比表全部指标行骨架，缓存四个数据单元格节点以便后续只改文本不重排 DOM
   private buildTableSkeleton(): void {
     const tbody = mustEl('v3-table-body');
     for (const def of METRIC_ROWS) {
@@ -633,7 +647,7 @@ export class CompareView {
     return rows;
   }
 
-  // 导出实验 CSV：包含配置摘要区、12 项指标当前汇总表与全部历史时间序列，开头加 UTF-8 BOM 防止表格软件乱码
+  // 导出实验 CSV：包含配置摘要区、全部指标当前汇总表与全部历史时间序列，开头加 UTF-8 BOM 防止表格软件乱码
   async exportCompareCsv(): Promise<SaveOutcome> {
     const lc = this.leftKernel.getConfig();
     const rc = this.rightKernel.getConfig();

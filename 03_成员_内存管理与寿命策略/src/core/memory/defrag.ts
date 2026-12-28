@@ -3,7 +3,7 @@
  * 先规划确认目标空槽足够再整页原子搬移，严格同步 PTE.refCount、块 vaddr/vpnBase 与源页解绑回收。
  */
 // 类型与页表/槽位工具导入：合并腾空只操作私有进程页表与块句柄字段，不依赖具体池实现细节。
-import type { BlockRecord, SlabPageInfo, ZoneId } from '../types';
+import type { BlockRecord, SlabPageInfo, ZoneId } from '../../../../01_组长_架构与内核/src/core/types';
 import { allocateVpnSegment, setPageMapping, type MappingTable } from './pagetable';
 import { findFirstFreeSlot } from './slab';
 import { PAGE_SIZE } from './zone';

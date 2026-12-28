@@ -1,6 +1,6 @@
 /** 32 槽上下文寿命滑窗、在途超龄表与自然释放样本管理（设计 §5.3.1）。 */
 // 导入监控事件与寿命推断类型，以及推断器阈值常量和纯函数；画像库只存观测结果，推理规则集中在 inferencer.ts。
-import type { BehaviorTag, LifecycleEstimate, MonitorEvent } from '../types';
+import type { BehaviorTag, LifecycleEstimate, MonitorEvent } from '../../../../01_组长_架构与内核/src/core/types';
 import { FAST_LIFE_MAX_TICKS, inferLifecycle, SLOW_LIFE_MIN_TICKS, WINDOW_N } from './inferencer';
 
 // 单个上下文的画像统计：以“代码调用点 allocSiteId + 是否共享”为粒度聚合寿命分布，而非按 PID 聚合。

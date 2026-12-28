@@ -4,20 +4,20 @@ import {
   PolicyEngine, UI_POLICY_GROUP_IDS, buildContextKey, computeEvidenceWeights, getPolicyPreset,
   getZonePresets, inferLifecycle, selectZone,
 } from '../../src/core/policy';
-import { mixLogicalSeed, mulberry32 } from '../../src/core/prng';
+import { mixLogicalSeed, mulberry32 } from '../../../01_组长_架构与内核/src/core/prng';
 import {
   buildAllocSiteId,
   type ExecContext, type ExecHost, type GlobalPressureView, type KernelAllocRequest,
   type LoadedInstr, type MicroInstr, type MonitorEvent, type PolicySwitches, type SyscallInstr,
   type ZoneSummary,
-} from '../../src/core/types';
-import { Interpreter, loadFunction } from '../../src/world/interpreter';
+} from '../../../01_组长_架构与内核/src/core/types';
+import { Interpreter, loadFunction } from '../../../04_成员_设备世界与可视化/src/world/interpreter';
 import {
   SITE_S2_FAST, SITE_S2_SLOW, SITE_S4_FAST, SITE_S4_SLOW, SITE_S6_BIZ, getAllTemplates, getTemplateSites, getWorkloadTemplate,
-} from '../../src/world/templates';
-import { computePlannedHoldTicks, getPlannedHoldRange } from '../../src/world/planned_hold';
-import { buildScenarioPlan, buildT1Plan, getScenarioName } from '../../src/world/scenarios';
-import { SCENARIO_IDS, type ScenarioId } from '../../src/world/scenario_types';
+} from '../../../04_成员_设备世界与可视化/src/world/templates';
+import { computePlannedHoldTicks, getPlannedHoldRange } from '../../../04_成员_设备世界与可视化/src/world/planned_hold';
+import { buildScenarioPlan, buildT1Plan, getScenarioName } from '../../../04_成员_设备世界与可视化/src/world/scenarios';
+import { SCENARIO_IDS, type ScenarioId } from '../../../04_成员_设备世界与可视化/src/world/scenario_types';
 import { decideOracleAllocation } from '../../tools/oracle_policy';
 
 function makeReq(overrides: Partial<KernelAllocRequest> = {}): KernelAllocRequest {

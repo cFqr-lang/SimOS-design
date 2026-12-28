@@ -1,6 +1,6 @@
 /** 策略组标识与预设类型（纯类型声明，供 policy/ 内部按 './preset_types' 引用，外部按 './policy/preset_types' 引用）。 */
 // 纯类型模块：只以 type 导入开关类型，编译后无任何运行时输出代码。
-import type { PolicySwitches } from '../types';
+import type { PolicySwitches } from '../../../../01_组长_架构与内核/src/core/types';
 
 // 策略组唯一标识字面量联合类型：固定 11 项（5 个主对照/方案组、G5 先知参考组、5 个单变量消融组），拼写错误可在编译期拦截。
 export type PolicyGroupId =

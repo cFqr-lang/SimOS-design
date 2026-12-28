@@ -1,6 +1,6 @@
 /** S1~S6、H-S1/H-S2、CUSTOM 与 T1 的纯数据场景计划生成器（设计 §7.4、§7.4.1、§8.1）。 */
-import { hashText, mixLogicalSeed, mulberry32 } from '../core/prng';
-import type { ProcessRole, WorkloadKind } from '../core/types';
+import { hashText, mixLogicalSeed, mulberry32 } from '../../../01_组长_架构与内核/src/core/prng';
+import type { ProcessRole, WorkloadKind } from '../../../01_组长_架构与内核/src/core/types';
 import type {
   InitialProcessSpec, InitialThreadSpec, PlannedBatch, PlannedBatchItem,
   ScenarioId, ScenarioPlan, SpawnPlanItem,

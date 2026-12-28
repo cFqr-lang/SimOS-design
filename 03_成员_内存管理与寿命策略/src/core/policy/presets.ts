@@ -1,6 +1,6 @@
 /** 策略五开关预设、11 个策略组定义与 K=2/3/5 寿命区数组配置（设计 §4.3、§6.5）。 */
 // 导入开关与区配置类型，以及策略组 ID 与预设结构的内部类型契约。
-import type { PolicySwitches, ZoneConfig } from '../types';
+import type { PolicySwitches, ZoneConfig } from '../../../../01_组长_架构与内核/src/core/types';
 import type { PolicyGroupId, PolicyPreset } from './preset_types';
 
 // 五开关全开基座：消融实验采用“基准方案减一项”的单变量控制思想，统一从全开出发关闭指定一项。

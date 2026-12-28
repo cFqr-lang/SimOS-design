@@ -8,7 +8,7 @@ import { executeTwoPhaseCompaction } from '../../src/core/memory/defrag';
 import type {
   AllocDecision, BlockRecord, KernelAllocRequest, LifeClass, MemoryDeps,
   PageTableEntry, PolicySwitches, SlabPageInfo, ZoneId,
-} from '../../src/core/types';
+} from '../../../01_组长_架构与内核/src/core/types';
 
 /** 可复现的伪随机数发生器（避免测试随机种子漂移）。 */
 function mulberry32(seed: number): () => number {

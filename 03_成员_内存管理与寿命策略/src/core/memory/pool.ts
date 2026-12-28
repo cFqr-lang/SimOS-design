@@ -3,7 +3,7 @@
  * 统一封装公共 FreePool、G3 各区私有 privateFreePfns 与基础设施借用集合，owner 数组只存整数编码。
  */
 // 仅依赖 ZoneId 类型与区下标换算工具，物理池本身不做寿命推断，职责严格限定在片源分配与原路归还。
-import type { ZoneId } from '../types';
+import type { ZoneId } from '../../../../01_组长_架构与内核/src/core/types';
 import { findZoneIndex, type ZoneRuntime } from './zone';
 
 // 三种互斥池模式：GLOBAL 全局混放基线（owner=-2）、G3_QUOTA 固定私有配额、LIFETIME_ZONES 零预留共享公共池。

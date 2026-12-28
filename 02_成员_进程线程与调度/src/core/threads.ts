@@ -2,10 +2,10 @@
  * KSE 与 UCB 的线程实体表（设计 §3.2）。
  * 所有执行流编号为安全正整数，logicalTaskOrdinal = arrivalSeq * 1048576 + spawnOrdinalWithinTask。
  */
-import { mixLogicalSeed } from './prng';
+import { mixLogicalSeed } from '../../../01_组长_架构与内核/src/core/prng';
 import type {
   ExecContext, KSE, UCB, PCB,
-} from './types';
+} from '../../../01_组长_架构与内核/src/core/types';
 
 export function newContext(
   seed: number, arrivalSeq: number, spawnOrdinal: number, defaultFunc = 'main',

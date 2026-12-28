@@ -28,8 +28,11 @@ const FORBIDDEN_POLICY_IDS = new Set([
   // 同时封禁 §6.5 计划持有期字段名，防止策略层通过参数别名读到未来释放计划
   'plannedHoldTicks',
 ]);
-// 策略层模块导入白名单：只允许同目录相对模块以及类型定义、内核随机源两个指定上级模块。
-const ALLOWED_POLICY_IMPORT = (spec) => spec.startsWith('./') || spec === '../types' || spec === '../prng';
+// 策略层模块导入白名单：允许同目录 ./ 模块，以及指向 01 公共契约 types 与内核随机源 prng 的规范路径（兼容四目录直连的跨包相对 import）。
+const ALLOWED_POLICY_IMPORT = (spec) => {
+  const norm = spec.replace(/\\/g, '/');
+  return spec.startsWith('./') || spec === '../types' || spec === '../prng' || /(?:^|\/)src\/core\/(?:types|prng)$/.test(norm);
+};
 
 // 只从 AST 确认的注释区间里检测 @ts-ignore / @ts-expect-error，字符串字面量中的同名文本不误伤，正则 /[/*]/ 也不干扰。
 function collectComments(sf, code) {
@@ -56,8 +59,22 @@ function collectComments(sf, code) {
   return comments;
 }
 
+// 四包镜像目录完整清单（无参调用时逐包扫描合并错误，使拆分布局也能一次覆盖 01–04 全部源码）。
+const allPackageRoots = [
+  '01_组长_架构与内核',
+  '02_成员_进程线程与调度',
+  '03_成员_内存管理与寿命策略',
+  '04_成员_设备世界与可视化',
+]
+  .map((name) => path.resolve(default01Dir, '..', name))
+  .filter((dir) => fs.existsSync(dir));
+
 // 纯函数边界检查入口：返回错误描述字符串数组（空数组代表通过），自身绝不调用 process.exit，方便单测断言。
-export function checkBoundaries(rootDir = default01Dir) {
+// 不传 rootDir 时扫描全部四个工作包目录；显式传入 rootDir 时仅扫描该单根目录（保持夹具单测行为不变）。
+export function checkBoundaries(rootDir) {
+  if (rootDir === undefined) {
+    return allPackageRoots.flatMap((pkgRoot) => checkBoundaries(pkgRoot));
+  }
   const resolvedRoot = path.resolve(rootDir);
   const errors = [];
   // 统一把绝对路径转成相对扫描根的路径用于报错展示，跨机器日志可读且稳定。
@@ -139,11 +156,12 @@ export function checkBoundaries(rootDir = default01Dir) {
 // 仅在作为命令行脚本直接运行时读取可选根目录参数并打印结果；被 Vitest 等 import 时只导出纯函数不退出进程。
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isCli) {
-  const targetRoot = process.argv[2] ? path.resolve(process.argv[2]) : default01Dir;
+  const targetRoot = process.argv[2] ? path.resolve(process.argv[2]) : undefined;
   const errs = checkBoundaries(targetRoot);
   if (errs.length) {
     console.error(errs.join('\n'));
     process.exit(1);
   }
-  console.error(`边界与公平性 AST 检查通过（扫描根：${targetRoot}；导入白名单/未来字段/随机源时钟/any/oracle 隔离全部通过）`);
+  const scopeLabel = targetRoot ?? '01–04 全部工作包目录';
+  console.error(`边界与公平性 AST 检查通过（扫描范围：${scopeLabel}；导入白名单/未来字段/随机源时钟/any/oracle 隔离全部通过）`);
 }

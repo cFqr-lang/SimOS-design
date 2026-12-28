@@ -3,7 +3,7 @@
 import type {
   DecisionReason, GlobalPressureView, KernelAllocRequest, LifeClass, LifecycleEstimate,
   PolicySwitches, ZoneConfig, ZoneId, ZoneSummary,
-} from '../types';
+} from '../../../../01_组长_架构与内核/src/core/types';
 
 // selectZone 输出结构：目标寿命区 ID、决策原因码和每个候选区的最终得分（供日志与归因展示）。
 export interface ZoneSelection {

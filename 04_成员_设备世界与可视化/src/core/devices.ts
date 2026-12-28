@@ -7,8 +7,8 @@
  */
 import type {
   FdEntry, MicroInstr, MonitorEvent, PCB,
-} from './types';
-import type { MemoryManager } from './memory';
+} from '../../../01_组长_架构与内核/src/core/types';
+import type { MemoryManager } from '../../../03_成员_内存管理与寿命策略/src/core/memory';
 
 type SockInstr = Extract<MicroInstr, { op: 'SOCK' }>;
 

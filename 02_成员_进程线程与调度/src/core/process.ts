@@ -8,7 +8,7 @@
  */
 import type {
   ProcessPageTableHandle, ProcessRole, TaskState, WorkloadKind, PCB,
-} from './types';
+} from '../../../01_组长_架构与内核/src/core/types';
 
 export interface ProcessCreateOptions {
   pid: number;

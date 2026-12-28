@@ -6,6 +6,12 @@
 
 按照仓库根《技术选型与四人分工.md》的工作包职责，属于另外三位成员职责的模块源码与专项测试**已从 01 移出**，放到各自对应的成员目录中，由各成员在自己的目录里继续阅读、调整和修改。各目录保留原工程相对路径作为**镜像路径**（例如 `03_成员_内存管理与寿命策略/src/core/memory/manager.ts` 对应合并后的 `src/core/memory/manager.ts`），方便日后直接合并回同一棵工程目录树。
 
+> **编号与防重叠铁律（唯一现行口径）**：成员与工作包只使用 **`01`、`02`、`03`、`04`** 编号，**废止 A/B/C/D 成员代号**。旧设计稿中的 A（内核+调度+syscall+设备）、B（内存+跑批器）、C（策略+解释器+场景）、D（Electron 外壳+UI+打包）都不是现行某一个目录的等价物，切勿直接按字母找目录：
+> - `kernel.ts` 总装、`types.ts` 契约、Electron 主进程/preload、打包与门禁归 **01**；`process/threads/scheduler/ult_dispatch/sync_ipc` 归 **02**（01 不管具体调度算法与锁表，02 不管主循环与契约合并）。
+> - `memory/` 与 `policy/` **都归 03**（含 `memory/metrics.ts`、`tools/oracle_policy.ts`、`tools/g5_bridge.ts`）；`syscall.ts`、`devices.ts`（含页缓存 `pageCache` 索引与 IRQ1 请求侧）、`interpreter.ts`、`templates.ts`、`scenarios.ts`、`runtime/`、`src/ui/`、以及 `tools/run_experiments.ts` 等**跑批器/矩阵文件都归 04**（解释器与跑批器不再归旧 C/旧 B）。
+> - `electron/` 外壳与打包配置归 **01**，`src/ui/` 前端三视图归 **04**，UI 通过 preload/IPC 取快照，不直接实例化 `Kernel`。
+> - `D1–D9` 只是工期天数、`A1–A5` 只是消融组；`a_scheduler.test.ts`（02）、`b_memory.test.ts` 与 `c_policy.test.ts`（03）只是历史测试文件名，归属以所在目录为准。旧字母逐模块换算表见根《技术选型与四人分工.md》。
+
 ### 各目录当前负责的文件
 
 - **`01_组长_架构与内核`（本目录，保留）**：
@@ -14,7 +20,7 @@
   - 无头批处理单局入口与确定性：`src/world/batch_entry.ts`、`batch_types.ts`、`fingerprint.ts`、`selfcheck.ts`
   - 门禁与启动脚本：`scripts/check_boundaries.mjs`、`dev-electron.mjs`、`dev_electron.py`、`selfcheck.ts`、`verify.mjs`
   - 集成与契约测试：`tests/integration/contract.test.ts`、`determinism.test.ts`、`boundary.test.mjs`、`experiment_and_wiring.test.ts`、`integration.test.ts`
-  - 构建与最终打包配置：`package` 外层配置以外的 `vite.config.ts`、`tsconfig.json`、`index.html`、`electron-builder.yml`、`afterPack.cjs`、`.gitignore`、`.dockerignore`
+  - 构建与最终打包配置：`vite.config.ts`、`tsconfig.json`、`index.html`、`electron-builder.yml`、`afterPack.cjs`、`.gitignore`、`.dockerignore`（根 `package.json`/`package-lock.json` 同样归 01 收口）
 - **`02_成员_进程线程与调度`（6 个文件）**：
   - `src/core/process.ts`、`threads.ts`、`scheduler.ts`、`ult_dispatch.ts`、`sync_ipc.ts`
   - `tests/integration/a_scheduler.test.ts`
@@ -30,53 +36,34 @@
   - 实验矩阵与跑批输出：`tools/run_experiments.ts`、`batch_worker.ts`、`experiment_matrix.ts`、`scripts/run_experiments.ts`、`experiments/default_matrix.json`
   - 专项测试：`tests/integration/interpreter.test.ts`
 
-### 成员修改与回收合并约定
+### 成员修改与跨目录引用约定
 
 1. 各成员只在**自己目录**内修改自己工作包的文件，路径保持上面的相对镜像结构不变，不要另建 `package.json`，也不要另改 `src/core/types.ts`（公共类型改动统一向组长提申请）。
-2. 移交期间四个目录单独拆开**不能直接编译运行**，因为各模块之间通过相对路径互相 import（例如 `kernel.ts` 引用 `./memory`、`./scheduler` 等）。成员单独开发时如需本地编译调试，可临时把 01 的公共部分拷到自己目录调试，但**正式提交只提交自己工作包名下的文件**。
-3. 各成员改完确认后，把各自目录的镜像文件合并回 01（或仓库根同一棵工程树）即可恢复完整可运行工程。合并回 01 后在仓库根 PowerShell 执行：
+2. **四个目录已补齐跨包相对 import，原地即可直接编译、测试与构建**：例如 01 的 `kernel.ts` 直接引用 `../../03_成员_内存管理与寿命策略/src/core/memory`，03 的 `policy/` 直接引用 `../../../../01_组长_架构与内核/src/core/types`，04 的 `main.ts` 直接引用 01 的 `kernel.ts`。日常开发**不需要把文件互相拷贝合并**，直接运行 `verify.mjs`（或根目录 `npm run verify`）即可一次覆盖 01–04 全部源码与测试。
+3. **不要手工把 02/03/04 覆盖拷贝回 01**：手工覆盖会在 01 内制造重复源码副本，且源码里的跨包路径在合并后需要换算。需要临时合并成单树时，直接运行独立打包脚本 `node SimOS运行版/rebuild.mjs`，它会在系统临时目录内自动完成镜像合并、跨包 import 归一化、`tsc`、`vite` 与便携 `.exe` 打包，全程不改动四个源码目录。
 
-   ```powershell
-   # 把 02 / 03 / 04 三个成员目录下的镜像子目录（src、tests、tools 等）覆盖合并回 01
-   $target = '.\01_组长_架构与内核'
-   foreach ($member in @('.\02_成员_进程线程与调度', '.\03_成员_内存管理与寿命策略', '.\04_成员_设备世界与可视化')) {
-     Get-ChildItem -LiteralPath $member -Recurse -File | Where-Object { $_.Name -ne '.gitkeep' } | ForEach-Object {
-       $rel = $_.FullName.Substring((Resolve-Path $member).Path.Length + 1)
-       $dst = Join-Path $target $rel
-       New-Item -ItemType Directory -Path (Split-Path $dst) -Force | Out-Null
-       Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
-     }
-   }
-
-   # 合并回来后运行完整四步门禁与自检（即下方命令清单①~⑥）
-   node .\01_组长_架构与内核\scripts\verify.mjs
-   npx tsx .\01_组长_架构与内核\scripts\selfcheck.ts
-   ```
-
-   合回后即为移交前已验证的状态：四步门禁全绿（Vitest 10 文件 87/87 通过、边界 AST 与 `tsc` 零报错、`vite build` 成功），跨机自检指纹固定为 `ec2273ec79bb3880` / `88bd4037b245a1eb` / `bb5724e3b9ba5c07`。
+当前已实测（无需合并、原地执行）：四步门禁全绿（边界 AST 覆盖 01–04 四包、跨包 `tsc` 零报错、Vitest 10 文件 99/99 通过、`vite build` 成功），跨机自检指纹固定为 `ec2273ec79bb3880` / `88bd4037b245a1eb` / `bb5724e3b9ba5c07`，独立运行版打包脚本亦可正常产出 `SimOS运行版/SimOS.exe`。
 
 ---
 
-## 目录约定（合并回 01 后的工程结构）
+## 目录约定（当前四包直连原地结构）
 
-- `electron/` Electron 主进程 `main.cjs`、preload 和窗口生命周期（01 维护）
-- `src/core/` 内核总装 `kernel.ts` 与公共类型 `types.ts`（01）+ 调度/线程/同步模块（02 合并进来）+ 内存与策略模块（03 合并进来）+ 设备与系统调用模块（04 合并进来）
-- `src/world/` 无头批处理单局入口与自检共享实现（01）+ 解释器与场景生成（04 合并进来）
-- `src/ui/` UI 三视图、矩阵画布与样式（由 04 合并进来）
-- `tools/` 无头实验跑批器与 worker（由 04 合并进来）+ G5 桥与先知参考路由（由 03 合并进来）
-- `experiments/` 冻结实验矩阵配置 `default_matrix.json`（由 04 维护与合并）
-- `scripts/` 门禁/自检/开发启动脚本（01 维护）+ 跑批 CLI 包装 `run_experiments.ts`（由 04 合并进来）
-- `tests/` 集成/契约/边界测试（01 维护）+ 调度、内存、策略、解释器专项测试（02/03/04 合并进来）
-
-> 注意：下面“从仓库根目录直接复制可跑的命令清单”中的路径均以**合并回 01 后**的完整工程为准（例如 `tools/run_experiments.ts` 在合并前实际位于 `04_成员_设备世界与可视化/tools/run_experiments.ts`）。
+- `01_.../electron/`：Electron 主进程 `main.cjs`、preload（01 维护）
+- `01_.../src/core/`：内核总装 `kernel.ts` 与公共类型 `types.ts`、`prng.ts`（01）
+- `02_.../src/core/`：进程/线程/调度/两级分发/同步原语（02）
+- `03_.../src/core/memory/` 与 `policy/`、`03_.../tools/`：内存底座与寿命策略（03），`g5_bridge.ts` 与 `oracle_policy.ts`（03）
+- `04_.../src/core/` 的 `syscall.ts`/`devices.ts`/`runtime/`：系统调用与设备世界（04）
+- `04_.../src/world/`：解释器与场景生成（04）
+- `04_.../src/ui/`：UI 三视图、矩阵画布与样式（04，被 01 的 `index.html` 跨包引用）
+- `04_.../tools/` 与 `04_.../experiments/`：无头实验跑批器、worker、矩阵展开与 `default_matrix.json`（04）
+- `01_.../scripts/`：四包门禁、边界扫描、自检与开发启动脚本（01）
+- 各包的 `tests/`：跨包契约/边界/集成测试（01）+ 调度（02）、内存与策略（03）、解释器（04）专项测试
 
 ---
 
-## 为什么不用根目录 `npm run xxx`？
+## 根目录 `npm run` 与显式路径命令（两种均可用）
 
-仓库根 `package.json` 的 `scripts` 与 `main` 是按方案 §9.5 写在**仓库根**的默认路径（如 `tools/run_experiments.ts`、`scripts/check_boundaries.mjs`、`electron/main.cjs`、`tsconfig.json`），而当前仓库真实代码位于子目录 `01_组长_架构与内核/` 内，根目录既没有 `tsconfig.json`、`index.html`，也没有 `scripts/`、`tools/` 目录；且项目约定**不在本组修改根 `package.json`**。
-
-因此本目录所有验证与工具**不依赖根 `package.json` scripts**，直接从仓库根目录用 `npx` / `node` 显式指定 01 内路径运行即可；所有工具脚本内部输出与配置路径均用 `import.meta.url` 锚定 01 目录，**与 `process.cwd()` 无关**。依赖统一从仓库根 `node_modules`（Node 24、Electron 45、Vite 8、Vitest 5.1.2、TypeScript 5.9.3、tsx 4）解析。
+根 `package.json` 的 `main` 与 `scripts` 已按**四包直连原地结构**配置好（`main` 指向 `01_组长_架构与内核/electron/main.cjs`，各脚本指向 01/04 的真实文件），可直接在仓库根执行 `npm run verify`、`npm test`、`npm run typecheck`、`npm run build`、`npm run exp` 等。各脚本内部路径均用 `import.meta.url` 或配置文件位置锚定，**不依赖 `process.cwd()`**。依赖统一从仓库根 `node_modules` 解析。
 
 ---
 
@@ -86,35 +73,32 @@
 # ① 一键门禁（边界检查 → tsc 类型检查 → vitest 测试 → vite 生产构建，任一失败立即非 0 退出）
 node .\01_组长_架构与内核\scripts\verify.mjs
 
-# ② 边界与公平性 AST 检查（在根目录或 01 目录执行都会自动扫描 01/src/core、src/ui、src/world）
+# ② 边界与公平性 AST 检查（默认无参自动扫描 01–04 四个工作包目录；传具体路径则只扫该单根）
 node .\01_组长_架构与内核\scripts\check_boundaries.mjs
-# 在 01 目录内也可以：
-# node .\scripts\check_boundaries.mjs
+# 也可以用根 package.json 脚本：
+# npm run check:boundary
 
-# ③ TypeScript 严格类型检查（不产出文件）
+# ③ TypeScript 严格类型检查（跨四包全量，不产出文件）
 npx tsc -p .\01_组长_架构与内核\tsconfig.json --noEmit
 
-# ④ 运行全部集成/契约/边界盲测（或加 --run 之外的精确文件路径跑单个测试）
-npx vitest run .\01_组长_架构与内核\tests
+# ④ 运行 01–04 四包全部集成/契约/边界/专项测试（99 个用例）
+npx vitest run --root . .\01_组长_架构与内核\tests .\02_成员_进程线程与调度\tests .\03_成员_内存管理与寿命策略\tests .\04_成员_设备世界与可视化\tests
 
-# ⑤ Vite 生产构建（输出到 01_组长_架构与内核/dist/）
+# ⑤ Vite 生产构建（跨包直接引用 04 的 src/ui，输出到 01_组长_架构与内核/dist/）
 npx vite build --config .\01_组长_架构与内核\vite.config.ts
 
 # ⑥ 跨机器一致性自检：stdout 严格输出 3 行 `seed=<n> fingerprint=<16hex>`（99/100/101 各 10000 tick）
 npx tsx .\01_组长_架构与内核\scripts\selfcheck.ts
 
-# ⑦ 无头实验跑批：提交前快速冒烟（3 种子 × 77 = 231 局；默认 T=20000 tick）
-npx tsx .\01_组长_架构与内核\tools\run_experiments.ts --seeds 3
+# ⑦ 无头实验跑批：提交前快速冒烟（3 种子 × 77 = 231 局；默认 T=20000 tick；跑批器现位于 04）
+npx tsx .\04_成员_设备世界与可视化\tools\run_experiments.ts --seeds 3
 
-# ⑦b 单种子完整矩阵冒烟（77 局，输出到默认 01_组长_架构与内核/results/）
-npx tsx .\01_组长_架构与内核\tools\run_experiments.ts --seeds 1
+# ⑦b 单种子完整矩阵冒烟（77 局，输出到默认 04_成员_设备世界与可视化/results/）
+npx tsx .\04_成员_设备世界与可视化\tools\run_experiments.ts --seeds 1
 
 # ⑦c 正式全量：不带 --seeds，自动先跑 S1/S2/S5 校准折算 20000 tick 单局均值（§13.2）：
 #     单局均值 ≤5s → 30 种子 / 2310 局；>5s → 自动降为 20 种子 / 1540 局并在 summary.md 显著声明。
-npx tsx .\01_组长_架构与内核\tools\run_experiments.ts
-
-# ⑦d 旧包装入口同样可用（薄 CLI 转调 tools/run_experiments.ts）
-npx tsx .\01_组长_架构与内核\scripts\run_experiments.ts --seeds 3
+npx tsx .\04_成员_设备世界与可视化\tools\run_experiments.ts
 
 # ⑧ 本地 Electron 开发模式（先起 Vite 127.0.0.1:5173，就绪后拉起 Electron 窗口；关闭窗口自动清理 Vite）
 node .\01_组长_架构与内核\scripts\dev-electron.mjs
@@ -131,7 +115,7 @@ node .\01_组长_架构与内核\scripts\dev-electron.mjs
 | `--seeds-list 1,2` | 显式指定种子数值列表 | 无 |
 | `--workers W` | `worker_threads` 并发数 | `min(8, max(1, os.cpus().length - 1))` |
 | `--ticks T` | 单局模拟 tick 数 | `20000` |
-| `--out-dir <dir>` | 输出根目录 | `01_组长_架构与内核/results`（脚本目录锚定，非 cwd） |
+| `--out-dir <dir>` | 输出根目录 | `04_成员_设备世界与可视化/results`（脚本目录锚定，非 cwd） |
 | `--scenarios S1,S2` / `--groups G4_OURS,G1_FF` / `--no-g5` | 分片/调试用筛选（筛选运行会在报告中显著标注非全量） | 不筛选 |
 
 输出文件（全部在 `--out-dir` 内）：
@@ -149,30 +133,18 @@ node .\01_组长_架构与内核\scripts\dev-electron.mjs
 
 ---
 
-## 需要根 `package.json` 维护者合并的片段（本组不直接改根文件）
+## 已落地的根 `package.json` 配置（四包直连原地生效）
 
-若由根维护者统一合并，可将根 `package.json` 的 `"main"` 与 `"scripts"` 替换/合并为以下片段（Windows 上 `package.json` scripts 由 cmd.exe 执行，`&&` 合法；PowerShell 交互式命令行请换行或用分号分隔）：
+根 `package.json` 的 `"main"` 与 `"scripts"` **已经按四包直连原地结构写入生效**，其他成员不要再各自修改根 `package.json`（后续变更统一由 01 收口）：
 
-```json
-{
-  "main": "01_组长_架构与内核/electron/main.cjs",
-  "scripts": {
-    "dev": "vite --config 01_组长_架构与内核/vite.config.ts",
-    "build": "vite build --config 01_组长_架构与内核/vite.config.ts",
-    "typecheck": "tsc -p 01_组长_架构与内核/tsconfig.json --noEmit",
-    "test": "vitest run 01_组长_架构与内核/tests",
-    "check:boundary": "node 01_组长_架构与内核/scripts/check_boundaries.mjs",
-    "selfcheck": "tsx 01_组长_架构与内核/scripts/selfcheck.ts",
-    "exp": "tsx 01_组长_架构与内核/tools/run_experiments.ts",
-    "electron:dev": "node 01_组长_架构与内核/scripts/dev-electron.mjs",
-    "verify": "node 01_组长_架构与内核/scripts/verify.mjs",
-    "pack:win": "npm run build && electron-builder --win",
-    "pack:mac": "npm run build && electron-builder --mac"
-  }
-}
-```
-
-> 打包补充说明：若根维护者用 `electron-builder` 从仓库根打包，还需在 electron-builder 配置里把 `files`/`extraMetadata.main` 或 `directories.app` 指向 `01_组长_架构与内核` 的 `dist/` 与 `electron/`，确保包内 `main.cjs` 的 `../dist/index.html` 相对路径成立。
+- `main`：`01_组长_架构与内核/electron/main.cjs`
+- `verify`：`node 01_组长_架构与内核/scripts/verify.mjs`
+- `test`：`vitest run --root .` 加四个工作包的 `tests` 目录（共 10 个测试文件）
+- `typecheck`：`tsc -p 01_组长_架构与内核/tsconfig.json --noEmit`（include 覆盖四包源码、tools 与测试）
+- `build` / `dev`：使用 `01_组长_架构与内核/vite.config.ts`（其入口 HTML 已跨包指向 04 的 `src/ui/main.ts`）
+- `check:boundary` / `selfcheck`：调用 `01/scripts/` 下对应脚本
+- `exp`：`tsx 04_成员_设备世界与可视化/tools/run_experiments.ts`
+- `pack:win`：`node SimOS运行版/rebuild.mjs`（临时目录合并四包并归一跨包 import，打包出 `SimOS运行版/SimOS.exe`）
 
 ---
 

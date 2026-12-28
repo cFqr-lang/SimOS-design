@@ -2,7 +2,7 @@
 import type {
   AllocDecision, GlobalPressureView, KernelAllocRequest, LifeClass, LifecycleEstimate,
   PolicySwitches, ZoneSummary,
-} from '../src/core/types';
+} from '../../01_组长_架构与内核/src/core/types';
 import { selectZone } from '../src/core/policy/router';
 import { getZonePresets } from '../src/core/policy/presets';
 

@@ -146,42 +146,91 @@ export function drawTimeChart<T>(
     ctx.fillText(`右轴: ${options.rightUnit}`, padL + plotW, 11);
   }
 
-  // 逐条绘制序列折线，保存/恢复画布状态以隔离虚线样式与颜色。
-  for (const s of series) {
-    ctx.save();
-    ctx.strokeStyle = s.color;
-    ctx.fillStyle = s.color;
-    ctx.lineWidth = 1.8;
-    ctx.setLineDash(s.dashed ? (s.dashPattern ?? [6, 4]) : []);
-    ctx.beginPath();
-    // 把每个采样点的 (tick, value) 归一化映射到绘图区像素坐标。
-    for (let i = 0; i < samples.length; i += 1) {
-      const item = samples[i];
+  // 预先把各序列的 (tick, value) 映射为画布像素点数组，供重合检测与路径绘制复用
+  const seriesPoints = series.map((s) => {
+    const pts: Array<[number, number]> = [];
+    const span = s.axis === 'right' ? safeRightSpan : safeLeftSpan;
+    const base = s.axis === 'right' ? rightMin : leftMin;
+    for (const item of samples) {
       if (!item) continue;
       const xVal = xOf(item);
       const yVal = s.value(item);
       // 横纵坐标比例都夹在 [0,1]，防止越界样本画出图表外框。
       const px = padL + Math.max(0, Math.min(1, xVal / xMax)) * plotW;
-      const span = s.axis === 'right' ? safeRightSpan : safeLeftSpan;
-      const base = s.axis === 'right' ? rightMin : leftMin;
       const py = padT + plotH - Math.max(0, Math.min(1, (yVal - base) / span)) * plotH;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      pts.push([px, py]);
     }
+    return pts;
+  });
+
+  // 把预计算的点数组连成路径（仅开始一条路径，不描边，由调用者决定描边样式）
+  const tracePath = (pts: ReadonlyArray<[number, number]>): void => {
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i += 1) {
+      const p = pts[i]!;
+      if (i === 0) ctx.moveTo(p[0], p[1]);
+      else ctx.lineTo(p[0], p[1]);
+    }
+  };
+
+  // 若某序列与前面已画的同轴序列高度重合（>=55% 采样点像素距离 <= 2.5px），
+  // 返回前一条序列的颜色作为“描边光晕色”，避免后画的线把先画的线完全盖没导致看起来少线。
+  const findOverlapHaloColor = (index: number): string | null => {
+    const mine = seriesPoints[index]!;
+    if (mine.length === 0) return null;
+    const s = series[index]!;
+    for (let i = 0; i < index; i += 1) {
+      if (series[i]!.axis !== s.axis) continue;
+      const other = seriesPoints[i]!;
+      const n = Math.min(mine.length, other.length);
+      if (n === 0) continue;
+      let close = 0;
+      for (let k = 0; k < n; k += 1) {
+        const dx = mine[k]![0] - other[k]![0];
+        const dy = mine[k]![1] - other[k]![1];
+        if (Math.hypot(dx, dy) <= 2.5) close += 1;
+      }
+      if (close / n >= 0.55) return series[i]!.color;
+    }
+    return null;
+  };
+
+  // 逐条绘制序列折线，保存/恢复画布状态以隔离虚线样式与颜色。
+  for (let index = 0; index < series.length; index += 1) {
+    const s = series[index]!;
+    const pts = seriesPoints[index]!;
+    const haloColor = findOverlapHaloColor(index);
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    // 重合序列先用前一条线的颜色画一圈实线外框，使两条线在像素上同时可见且位置不偏移
+    if (haloColor !== null && pts.length > 0) {
+      ctx.strokeStyle = haloColor;
+      ctx.lineWidth = 5.2;
+      ctx.setLineDash([]);
+      tracePath(pts);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = s.color;
+    ctx.fillStyle = s.color;
+    ctx.lineWidth = 1.8;
+    ctx.setLineDash(s.dashed ? (s.dashPattern ?? [6, 4]) : []);
+    tracePath(pts);
     ctx.stroke();
     // 先还原实线设置，避免影响后续端点圆点或其它序列。
     ctx.setLineDash([]);
-    // 在最新采样点处画一个小圆点，强调当前实时值位置。
-    const last = samples.at(-1);
-    if (last) {
-      const xVal = xOf(last);
-      const yVal = s.value(last);
-      const px = padL + Math.max(0, Math.min(1, xVal / xMax)) * plotW;
-      const span = s.axis === 'right' ? safeRightSpan : safeLeftSpan;
-      const base = s.axis === 'right' ? rightMin : leftMin;
-      const py = padT + plotH - Math.max(0, Math.min(1, (yVal - base) / span)) * plotH;
+    // 在最新采样点处画一个小圆点，强调当前实时值位置（重合时同样画双色套圈圆点）。
+    const lastPt = pts.at(-1);
+    if (lastPt) {
+      if (haloColor !== null) {
+        ctx.fillStyle = haloColor;
+        ctx.beginPath();
+        ctx.arc(lastPt[0], lastPt[1], 4.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = s.color;
       ctx.beginPath();
-      ctx.arc(px, py, 2.5, 0, Math.PI * 2);
+      ctx.arc(lastPt[0], lastPt[1], 2.4, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();

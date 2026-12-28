@@ -4,7 +4,7 @@
  * 世界层定时项以桶结构 naturalFreeByTick 存放，桶内按全局单调入队序号 seq 升序处理；
  * 同时保留旧版 schedule/due 兼容接口供基础单测使用。
  */
-import type { ExecContext } from '../types';
+import type { ExecContext } from '../../../../01_组长_架构与内核/src/core/types';
 
 /** 世界层自然释放条目：持有者标签与通道 ExecContext 绑定，用于变量槽安全清理。 */
 export interface NaturalFreeEntry {

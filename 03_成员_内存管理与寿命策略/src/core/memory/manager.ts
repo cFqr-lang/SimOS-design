@@ -8,7 +8,7 @@ import type {
   KernelAllocRequest, LifeClass, MemoryDeps, MemoryRenderSnapshot, MetricsSnapshot, MonitorEvent,
   PageKind, PageTableEntry, PolicySwitches, ProcessPageTableHandle, SlabPageInfo, ZoneId,
   ZoneSummary, GlobalPressureView,
-} from '../types';
+} from '../../../../01_组长_架构与内核/src/core/types';
 // 两阶段半满页合并腾空算法独立在 defrag.ts，管理器只注入上下文并汇总 CPU 债务。
 import { executeTwoPhaseCompaction } from './defrag';
 // 不变量自检独立成模块，fast/deep 两档分级校验不阻塞日常跑批。

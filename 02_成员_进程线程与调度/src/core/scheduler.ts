@@ -2,7 +2,7 @@
  * 两级调度的第一级：KSE 调度器（设计 §3.2.2 / §3.2.3）。
  * 仅支持 RR（时间片轮转）与 PRIORITY（数值小者优先 + 优先级抢占，同优先级内 RR），严禁 MLFQ。
  */
-import type { KSE } from './types';
+import type { KSE } from '../../../01_组长_架构与内核/src/core/types';
 
 export type SchedulerAlgorithm = 'RR' | 'PRIORITY';
 

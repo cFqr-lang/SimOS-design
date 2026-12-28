@@ -3,7 +3,7 @@
 import type {
   AllocDecision, BehaviorTag, GlobalPressureView, IPolicyEngine, KernelAllocRequest,
   LifecycleEstimate, MonitorEvent, PolicySwitches, TickPolicyAdvice, ZoneConfig, ZoneSummary,
-} from '../types';
+} from '../../../../01_组长_架构与内核/src/core/types';
 import type { PolicyGroupId } from './preset_types';
 import { getPolicyPreset, getZonePresets } from './presets';
 import { LifecycleMonitor } from './lifecycle_monitor';
