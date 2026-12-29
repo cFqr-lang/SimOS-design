@@ -1068,10 +1068,28 @@ table.data-table {
   flex-wrap: wrap;
   gap: 7px 8px;
 }
+#view3-compare-preset { width: 176px; min-width: 0; font-weight: 600; color: #0369A1; }
 #view3-left-policy, #view3-right-policy { width: 164px; min-width: 0; }
 #view3-scenario { width: 184px; min-width: 0; }
 #view3-seed { width: 70px; }
 .v3-toolbar .clock-chip { margin-left: auto; }
+.settings-preset-row { margin-bottom: 10px; }
+.settings-rule-note {
+  margin-top: 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid #BAE6FD;
+  background: #F0F9FF;
+  color: #0369A1;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.settings-rule-note[data-state="warning"] {
+  border-color: #FCD34D;
+  background: #FFFBEB;
+  color: #92400E;
+  font-weight: 600;
+}
 
 .v3-matrices-grid {
   display: grid;
@@ -1453,33 +1471,8 @@ table.data-table {
   font-weight: 600;
 }
 
-/* 视图三离线页置换六算法实验室 */
-.pr-lab-pane {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 8px 10px;
-}
-.pr-controls {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-}
-.pr-seq-label input { width: 220px; font-family: Consolas, monospace; }
-#pr-frames-input { width: 58px; }
-.pr-grids {
-  display: grid;
-  grid-template-columns: 1.05fr 0.95fr;
-  gap: 10px;
-  align-items: start;
-}
-.pr-card { overflow: hidden; }
-.pr-card .table-wrap { max-height: 280px; overflow: auto; }
-
 @media (max-width: 1320px) {
   .workbench-grid { grid-template-columns: 235px minmax(350px, 1fr) 280px; }
   .lab-bottom-grid { grid-template-columns: 1fr; }
-  .pr-grids { grid-template-columns: 1fr; }
   .brand-sub { display: none; }
 }

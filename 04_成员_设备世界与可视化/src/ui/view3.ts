@@ -1,18 +1,19 @@
 import { Kernel } from '../../../01_组长_架构与内核/src/core/kernel';
 import type { MetricsSnapshot } from '../../../01_组长_架构与内核/src/core/types';
 import { UI_POLICY_GROUP_IDS, getPolicyPreset } from '../../../03_成员_内存管理与寿命策略/src/core/policy';
-import { SCENARIO_IDS } from '../world/scenario_types';
+import type { PolicyGroupId, PolicyPreset } from '../../../03_成员_内存管理与寿命策略/src/core/policy';
 import type { ScenarioId } from '../world/scenario_types';
 import { buildScenarioPlan, getScenarioName } from '../world/scenarios';
+import {
+  COMPARE_SCENARIO_IDS, SCENARIO_COMPARE_RULES, STANDARD_COMPARE_PRESETS,
+  getStandardComparePreset, resolveCompareSelection,
+  type ComparePresetSelectValue, type CompareScenarioId, type StandardComparePresetId,
+} from './compare_presets';
 import * as echarts from 'echarts/core';
 import type { ECharts, EChartsCoreOption } from 'echarts/core';
 import { LineChart } from 'echarts/charts';
 import { GridComponent, LegendComponent, LegendScrollComponent, TooltipComponent } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
-import {
-  PAGE_REPLACEMENT_POLICIES, isOfflinePageReplacementPolicy, simulatePageReplacement,
-  type PageReplacementPolicy, type PageReplacementResult,
-} from '../../../03_成员_内存管理与寿命策略/src/core/memory';
 import { drawMatrix } from './matrixCanvas';
 import {
   buildCsv, el, mustEl, saveTextContent, setText, showGlobalToast,
@@ -37,6 +38,10 @@ interface CompareSample {
   rightCompleted: number;
   leftSlab: number;
   rightSlab: number;
+  leftStranded: number;
+  rightStranded: number;
+  leftMoved: number;
+  rightMoved: number;
 }
 
 // 对比表指标行定义结构：声明行键名、中文标签、取值函数（free 为可选实时余量，禁止用 || 吞掉 0 值）、显示格式函数与差值格式函数
@@ -96,18 +101,114 @@ function signedInt(v: number): string {
   return n > 0 ? `+${n}` : String(n);
 }
 
-// 生成策略下拉框的选项 HTML：value 保持完整策略组编号；教学基线与先知参考附加可见说明后缀防与正式方案混读
-function policyOptionsHtml(): string {
-  return UI_POLICY_GROUP_IDS.map((id) => {
-    const p = getPolicyPreset(id);
-    let suffix = '';
-    if (p.groupId === 'C1_NF' || p.groupId === 'C2_WF' || p.groupId === 'C3_QF') {
-      suffix = '（教学基线·不计入77局矩阵）';
-    } else if (p.groupId === 'G5_ORACLE') {
-      suffix = '（离线先知参考）';
+// 对比实例侧别角色：baseline 仅列传统/普通对照算法，ours 仅列我们自研的寿命聚簇方案及其消融变体
+export type CompareSideRole = 'baseline' | 'ours';
+
+// 视图三左右策略分组清单：保证普通对照算法与自研新算法严格分列且互不重叠
+export interface View3PolicyPartition {
+  baselineClassic: PolicyPreset[];
+  baselineControl: PolicyPreset[];
+  oursPrimary: PolicyPreset[];
+  oursAblations: PolicyPreset[];
+}
+
+// 经典分配算法在左侧下拉中的优先展示顺序：把教材普通分配算法聚在一起便于快速切换对照
+const CLASSIC_BASELINE_ORDER: readonly PolicyGroupId[] = ['G1_FF', 'G2_BF', 'C1_NF', 'C2_WF', 'C3_QF'];
+
+// 按策略物理机制与归属将 UI_POLICY_GROUP_IDS 严格拆分为“普通对照”和“自研新算法”两组；
+// 经典普通算法按 CLASSIC_BASELINE_ORDER 排序在前。
+export function partitionView3Policies(): View3PolicyPartition {
+  const allPresets = UI_POLICY_GROUP_IDS.map((id) => getPolicyPreset(id));
+  const baselineAll = allPresets.filter((p) => p.poolMode !== 'LIFETIME_ZONES');
+  const oursAll = allPresets.filter((p) => p.poolMode === 'LIFETIME_ZONES');
+
+  const classicRank = new Map<PolicyGroupId, number>(CLASSIC_BASELINE_ORDER.map((id, idx) => [id, idx]));
+  const baselineClassic = baselineAll
+    .filter((p) => classicRank.has(p.groupId))
+    .sort((a, b) => (classicRank.get(a.groupId) ?? 99) - (classicRank.get(b.groupId) ?? 99));
+  const baselineControl = baselineAll.filter((p) => !classicRank.has(p.groupId));
+
+  const oursPrimary = oursAll.filter((p) => p.groupId === 'G4_OURS');
+  const oursAblations = oursAll.filter((p) => p.groupId !== 'G4_OURS');
+  return { baselineClassic, baselineControl, oursPrimary, oursAblations };
+}
+
+// 按给定对比场景，将左右两侧全部候选算法分成“当前场景可比”和“当前场景无对比意义”两档，
+// 确保所有策略都留在下拉列表中可见可选，同时明确标注哪些组合选后会被仲裁回退。
+export function partitionView3PoliciesForScenario(scenarioId: CompareScenarioId): {
+  comparableBaselines: PolicyPreset[];
+  nonComparableBaselines: PolicyPreset[];
+  comparableOurs: PolicyPreset[];
+  nonComparableOurs: PolicyPreset[];
+} {
+  const rule = SCENARIO_COMPARE_RULES[scenarioId];
+  const basePart = partitionView3Policies();
+  const orderedBaselines = [...basePart.baselineClassic, ...basePart.baselineControl];
+  const orderedOurs = [...basePart.oursPrimary, ...basePart.oursAblations];
+  return {
+    comparableBaselines: orderedBaselines.filter((p) => rule.allowedBaselines.includes(p.groupId)),
+    nonComparableBaselines: orderedBaselines.filter((p) => !rule.allowedBaselines.includes(p.groupId)),
+    comparableOurs: orderedOurs.filter((p) => rule.allowedOurs.includes(p.groupId)),
+    nonComparableOurs: orderedOurs.filter((p) => !rule.allowedOurs.includes(p.groupId)),
+  };
+}
+
+// 渲染单条策略 <option>：value 保持完整策略组编号；教学基线/先知与“当前场景无对比意义”均附明确可见标注
+function renderPolicyOption(p: PolicyPreset, comparable = true): string {
+  const notes: string[] = [];
+  if (p.groupId === 'C1_NF' || p.groupId === 'C2_WF' || p.groupId === 'C3_QF') {
+    notes.push('教学基线·不计入77局矩阵');
+  } else if (p.groupId === 'G5_ORACLE') {
+    notes.push('离线先知参考');
+  }
+  if (!comparable) {
+    notes.push('当前场景无对比意义');
+  }
+  const suffix = notes.length > 0 ? `（${notes.join('·')}）` : '';
+  return `<option value="${p.groupId}" title="${p.label}${comparable ? '' : '（当前场景无对比意义，选后将按固有方案回退）'}">${p.shortLabel} · ${p.groupId}${suffix}</option>`;
+}
+
+// 渲染带 <optgroup> 分组标题的选项片段；分组为空时省略外层标签避免空分组占位
+function renderOptgroup(label: string, presets: readonly PolicyPreset[], comparable = true): string {
+  if (presets.length === 0) return '';
+  return `<optgroup label="${label}">${presets.map((p) => renderPolicyOption(p, comparable)).join('')}</optgroup>`;
+}
+
+// 按对比侧别生成策略下拉框 HTML：默认左侧只含普通/传统对照算法，右侧只含我们新做的寿命感知方案；
+// 提供 scenarioId 时同时保留全部候选策略，但分两组明确标出“当前场景可比”与“无对比意义（选后回退固有方案）”。
+export function policyOptionsHtml(role: CompareSideRole, scenarioId?: CompareScenarioId): string {
+  if (scenarioId) {
+    const scPart = partitionView3PoliciesForScenario(scenarioId);
+    if (role === 'baseline') {
+      return (
+        renderOptgroup('当前场景可比对照（可选自由微调）', scPart.comparableBaselines, true)
+        + renderOptgroup('当前场景无对比意义（选后回退固有方案）', scPart.nonComparableBaselines, false)
+      );
     }
-    return `<option value="${p.groupId}" title="${p.label}">${p.shortLabel} · ${p.groupId}${suffix}</option>`;
-  }).join('');
+    return (
+      renderOptgroup('本场景适用方案（可选自由微调）', scPart.comparableOurs, true)
+      + renderOptgroup('当前场景无对比意义（选后回退固有方案）', scPart.nonComparableOurs, false)
+    );
+  }
+  const part = partitionView3Policies();
+  if (role === 'baseline') {
+    return (
+      renderOptgroup('经典普通分配算法', part.baselineClassic, true)
+      + renderOptgroup('静态分区与站点对照', part.baselineControl, true)
+    );
+  }
+  return (
+    renderOptgroup('自研核心方案', part.oursPrimary, true)
+    + renderOptgroup('本方案机制消融变体', part.oursAblations, true)
+  );
+}
+
+// 生成标准固化对比方案下拉框 HTML（toolbar 简短版 / modal 完整版）
+function comparePresetOptionsHtml(detailed = false): string {
+  const items = STANDARD_COMPARE_PRESETS.map(
+    (p) => `<option value="${p.id}" title="${p.rationale}">${detailed ? p.label : p.shortLabel}</option>`,
+  ).join('');
+  return `${items}<option value="custom">${detailed ? '自主微调（按当前场景可比性校验）' : '自主微调…'}</option>`;
 }
 
 // 生成场景下拉框显示文字：剥掉名称开头重复的编号与前导冒号空格后，拼成“编号 名称”格式
@@ -122,14 +223,16 @@ function scenarioLabel(id: ScenarioId): string {
 export const VIEW3_HTML = `
   <div class="v3-toolbar panel">
     <span id="v3-cfg-summary" class="cfg-summary-pill mono">G1_FF vs G4_OURS · S2 · seed=42</span>
-    <button id="btn-open-v3-settings" type="button" class="primary">⚙ 对比设置</button>
+    <select id="view3-compare-preset" data-testid="view3-compare-preset" aria-label="一键选择固有对比方案">${comparePresetOptionsHtml(false)}</select>
+    <button id="btn-open-v3-settings" type="button" class="primary">⚙ 自主微调</button>
     <button id="btn-swap" data-testid="btn-swap">⇄ 互换</button>
     <span class="toolbar-sep"></span>
     <button id="btn-v3-run" data-testid="btn-v3-run">⏸ 暂停</button>
     <button id="btn-v3-step" data-testid="btn-v3-step">⏭ 单步 100</button>
+    <button id="btn-v3-speed" type="button" title="切换自动对比推进速度（1x / 3x / 10x）">⚡ 1x</button>
     <button id="btn-export-csv" data-testid="btn-export-csv" class="primary">导出 CSV</button>
     <span id="v3-export-status" class="muted" style="font-size:11px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
-    <span class="clock-chip" id="v3-progress">tick <strong id="v3-tick">0</strong> / ${DURATION_TICKS}</span>
+    <span class="clock-chip" id="v3-progress">tick <strong id="v3-tick">0</strong> / <span id="v3-duration-total">${DURATION_TICKS}</span></span>
   </div>
 
   <div class="view-scroll">
@@ -159,29 +262,28 @@ export const VIEW3_HTML = `
         <div class="subtab-bar inline">
           <button id="tab-v3-charts" type="button" class="subtab-btn active">实时对比曲线（4 图）</button>
           <button id="tab-v3-table" type="button" class="subtab-btn">指标对比明细表（20 项）</button>
-          <button id="tab-v3-replacement" type="button" class="subtab-btn">③ 页置换六算法实验室</button>
         </div>
-        <span class="muted" style="font-size:11px">点击图例可显隐曲线 · 严格同源整数 tick</span>
+        <span id="v3-charts-hint" class="muted" style="font-size:11px">点击图例可显隐曲线 · 严格同源整数 tick</span>
       </div>
 
       <div id="v3-pane-charts" class="v3-charts-grid">
         <section class="panel chart-card">
-          <div class="panel-header compact"><h2>① FreePool 剩余片数曲线</h2><span class="muted" style="font-size:11px">0~4096 片（G3 空闲在各区私有池）</span></div>
+          <div class="panel-header compact"><h2>① Slab 整片归还次数（周转 ↑）</h2><span class="muted" style="font-size:11px">越高说明越早腾空整页归还公共池</span></div>
           <div class="chart-canvas-wrap"><div id="v3-chart-1" data-testid="v3-chart-1" class="echarts-host"></div></div>
           <div id="v3-legend-1" class="chart-legend"></div>
         </section>
         <section class="panel chart-card">
-          <div class="panel-header compact"><h2>② 半满滞留率 & 准入率</h2><span class="muted" style="font-size:11px">实线=准入 · 虚线=半满</span></div>
+          <div class="panel-header compact"><h2>② 半满滞留页比例（碎片 ↓）</h2><span class="muted" style="font-size:11px">自适应纵轴 · 越低越少半满卡死页</span></div>
           <div class="chart-canvas-wrap"><div id="v3-chart-2" data-testid="v3-chart-2" class="echarts-host"></div></div>
           <div id="v3-legend-2" class="chart-legend"></div>
         </section>
         <section class="panel chart-card">
-          <div class="panel-header compact"><h2>③ OOM 拒绝 & 完成批次数</h2><span class="muted" style="font-size:11px">左轴 OOM / 右轴完成</span></div>
+          <div class="panel-header compact"><h2>③ 时间平均滞留字节（浪费 ↓）</h2><span class="muted" style="font-size:11px">meanStrandedBytes · 越低碎片浪费越少</span></div>
           <div class="chart-canvas-wrap"><div id="v3-chart-3" data-testid="v3-chart-3" class="echarts-host"></div></div>
           <div id="v3-legend-3" class="chart-legend"></div>
         </section>
         <section class="panel chart-card">
-          <div class="panel-header compact"><h2>④ Slab 整片归还次数</h2><span class="muted" style="font-size:11px">slabPagesRecycled</span></div>
+          <div class="panel-header compact"><h2>④ 主动合并搬移 & OOM 拒绝</h2><span class="muted" style="font-size:11px">实线=合并搬移(左轴↑) · 虚线=OOM(右轴↓)</span></div>
           <div class="chart-canvas-wrap"><div id="v3-chart-4" data-testid="v3-chart-4" class="echarts-host"></div></div>
           <div id="v3-legend-4" class="chart-legend"></div>
         </section>
@@ -203,83 +305,6 @@ export const VIEW3_HTML = `
           </table>
         </div>
       </div>
-
-      <!-- 纯离线经典页置换六算法对比实验子页（X-03-01 教学可视化模块，绝不接入在线 Kernel 分配路由） -->
-      <div id="v3-pane-replacement" class="pr-lab-pane" hidden>
-        <div class="pr-controls">
-          <span class="tag-badge" title="仅用于经典算法教学演示，不参与 Kernel 在线选区">纯离线教学实验 · OPT 仅作理论下界参考</span>
-          <label class="cfg-item">预设序列
-            <select id="pr-preset-select" aria-label="预设页引用串">
-              <option value="1,2,3,4,1,2,5,1,2,3,4,5">教材经典（12 步）</option>
-              <option value="7,0,1,2,0,3,0,4,2,3,0,3,2,1,2,0,1,7,0,1">局部性基准（20 步）</option>
-              <option value="1,2,3,4,1,2,5,1,2,3,4,5" data-frames="4">Belady 异常验证（4 框）</option>
-            </select>
-          </label>
-          <label class="cfg-item pr-seq-label">引用串
-            <input id="pr-seq-input" type="text" value="1,2,3,4,1,2,5,1,2,3,4,5" aria-label="自定义页号序列" />
-          </label>
-          <label class="cfg-item">物理框数
-            <input id="pr-frames-input" type="number" min="1" max="16" value="3" aria-label="物理页框数" />
-          </label>
-          <button id="btn-pr-run" type="button" class="primary">▶ 运行六算法对比</button>
-          <label class="cfg-item" style="margin-left:auto">查看逐步轨迹
-            <select id="pr-trace-policy" aria-label="选择展示逐步轨迹的算法">
-              <option value="LRU">LRU（最近最久未用）</option>
-              <option value="CLOCK">CLOCK（二次机会时钟）</option>
-              <option value="FIFO">FIFO（先进先出）</option>
-              <option value="LFU">LFU（最少访问频次）</option>
-              <option value="MFU">MFU（最多访问频次）</option>
-              <option value="OPT">OPT（离线最优参考）</option>
-            </select>
-          </label>
-        </div>
-
-        <div class="pr-grids">
-          <section class="panel pr-card">
-            <div class="panel-header compact">
-              <h2>六算法命中率与缺页次数对比</h2>
-              <span id="pr-summary-meta" class="muted" style="font-size:11px">—</span>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>算法</th>
-                    <th>属性</th>
-                    <th>命中</th>
-                    <th>缺页</th>
-                    <th>换出</th>
-                    <th>缺页率</th>
-                    <th>命中率</th>
-                  </tr>
-                </thead>
-                <tbody id="pr-summary-body"></tbody>
-              </table>
-            </div>
-          </section>
-
-          <section class="panel pr-card">
-            <div class="panel-header compact">
-              <h2 id="pr-trace-title">逐步装入与淘汰轨迹</h2>
-              <span class="muted" style="font-size:11px">点击左侧算法行也可切换轨迹</span>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>步</th>
-                    <th>页号</th>
-                    <th>结果</th>
-                    <th>淘汰页</th>
-                    <th>驻留物理框内容</th>
-                  </tr>
-                </thead>
-                <tbody id="pr-trace-body"></tbody>
-              </table>
-            </div>
-          </section>
-        </div>
-      </div>
     </div>
   </div>
 
@@ -291,26 +316,51 @@ export const VIEW3_HTML = `
         <button id="btn-close-v3-settings" class="modal-close" type="button" aria-label="关闭对比设置">×</button>
       </div>
       <div class="modal-body">
+        <label class="settings-field settings-preset-row">
+          <span>固有标准对照方案（一键套用；自主微调若不可比将自动回退）</span>
+          <select id="view3-modal-preset" data-testid="view3-modal-preset" aria-label="弹窗内固有对比方案">${comparePresetOptionsHtml(true)}</select>
+        </label>
         <div class="settings-grid">
           <label class="settings-field">
-            <span>左实例策略</span>
-            <select id="view3-left-policy" data-testid="view3-left-policy" aria-label="左侧对比策略">${policyOptionsHtml()}</select>
+            <span id="v3-left-policy-label">左实例策略（普通对照算法）</span>
+            <select id="view3-left-policy" data-testid="view3-left-policy" aria-label="左侧对比策略">${policyOptionsHtml('baseline', 'S2')}</select>
           </label>
           <label class="settings-field">
-            <span>右实例策略</span>
-            <select id="view3-right-policy" data-testid="view3-right-policy" aria-label="右侧对比策略">${policyOptionsHtml()}</select>
+            <span id="v3-right-policy-label">右实例策略（自研新算法）</span>
+            <select id="view3-right-policy" data-testid="view3-right-policy" aria-label="右侧对比策略">${policyOptionsHtml('ours', 'S2')}</select>
           </label>
           <label class="settings-field">
             <span>对比场景</span>
             <select id="view3-scenario" data-testid="view3-scenario" aria-label="视图三对比场景">
-              ${SCENARIO_IDS.map((id) => `<option value="${id}">${scenarioLabel(id)}</option>`).join('')}
+              <optgroup label="内存分配对比场景">
+                ${COMPARE_SCENARIO_IDS.map((id) => `<option value="${id}">${scenarioLabel(id)}</option>`).join('')}
+              </optgroup>
+              <optgroup label="其他系统场景（无内存对比意义·选后回退）">
+                <option value="S3">${scenarioLabel('S3')}（无内存对比意义）</option>
+              </optgroup>
             </select>
           </label>
           <label class="settings-field">
             <span>随机种子</span>
             <input id="view3-seed" data-testid="view3-seed" type="number" min="0" step="1" value="42" aria-label="视图三随机种子" />
           </label>
+          <label class="settings-field">
+            <span>仿真总时长 (tick)</span>
+            <input id="view3-duration" data-testid="view3-duration" type="number" min="1000" max="200000" step="2000" value="${DURATION_TICKS}" aria-label="视图三仿真总时长" />
+          </label>
+          <label class="settings-field">
+            <span>快捷时长预设</span>
+            <select id="view3-duration-preset" aria-label="快捷时长预设">
+              <option value="10000">10,000 tick（快速预览）</option>
+              <option value="20000" selected>20,000 tick（标准实验）</option>
+              <option value="40000">40,000 tick（双倍观察）</option>
+              <option value="60000">60,000 tick（长周期学习）</option>
+              <option value="100000">100,000 tick（超长演化）</option>
+              <option value="custom">自定义数值…</option>
+            </select>
+          </label>
         </div>
+        <div id="v3-rule-note" class="settings-rule-note"></div>
         <div class="modal-footer-actions">
           <button id="btn-v3-reset" data-testid="btn-v3-reset">加载并复位</button>
           <button id="btn-done-v3-settings" type="button" class="primary">完成</button>
@@ -327,8 +377,9 @@ export class CompareView {
   private scenarioId: ScenarioId = 'S2';
   private seed = 42;
   private durationTicks = DURATION_TICKS;
-  // 自动对比运行开关与帧步进时间欠账累加器（单位：折算后的 tick）
+  // 自动对比运行开关、推进倍率（1x/3x/10x）与帧步进时间欠账累加器（单位：折算后的 tick）
   private v3Running = true;
+  private speedMultiplier: 1 | 3 | 10 = 1;
   private tickDebt = 0;
   // 历史时间序列采样数组与上次采样所在 tick（初始取极小负数保证 t=0 采样必被记录）
   private samples: CompareSample[] = [];
@@ -345,20 +396,56 @@ export class CompareView {
   private chartsResizeObserver: ResizeObserver | null = null;
   private resizeRafId = 0;
   private chartsNeedFullReset = true;
-  // 离线页置换六算法实验室最近一次计算结果缓存，方便在算法行间快速切换轨迹
-  private lastPrResults: PageReplacementResult[] = [];
+  // 左右侧策略角色是否已通过“互换”按钮对调：false 时左普通对照/右自研新算法，true 时对调
+  private sidesSwapped = false;
+  // 最近一次有效/激活的标准固化方案（当用户自主微调挑出无可比性组合时，按该标准或目标场景固有方案回退）
+  private activePresetId: StandardComparePresetId = 'exp_h1_interleave';
 
   constructor(readonly root: HTMLElement) {
-    // 注入模板并设定默认对比组合：左 G1_FF（首次适应全局混放）对右 G4_OURS（寿命感知），场景 S2
+    // 注入模板并按默认固有方案 1（S2：G1_FF vs G4_OURS）完成首帧装载
     root.innerHTML = VIEW3_HTML;
-    mustEl<HTMLSelectElement>('view3-left-policy').value = 'G1_FF';
-    mustEl<HTMLSelectElement>('view3-right-policy').value = 'G4_OURS';
-    mustEl<HTMLSelectElement>('view3-scenario').value = 'S2';
-    // 依次构建指标表骨架、绑定工具栏交互事件、首次计算离线页置换卡片，并立即装载默认对比双实例
+    this.syncDropdownsForScenario('S2', 'G1_FF', 'G4_OURS', 'exp_h1_interleave');
+    // 依次构建指标表骨架、绑定工具栏交互事件，并立即装载默认对比双实例
     this.buildTableSkeleton();
     this.bindEvents();
-    this.runPageReplacementLab();
     this.reloadCompare(true);
+  }
+
+  // 按当前场景可比性规则刷新左右下拉框选项集合，并同步标签文本与预设下拉高亮状态
+  private syncDropdownsForScenario(
+    scenarioId: CompareScenarioId,
+    baselinePolicy: PolicyGroupId,
+    oursPolicy: PolicyGroupId,
+    presetValue: ComparePresetSelectValue,
+    noteOverride?: { state: 'info' | 'warning'; text: string },
+  ): void {
+    const l = mustEl<HTMLSelectElement>('view3-left-policy');
+    const r = mustEl<HTMLSelectElement>('view3-right-policy');
+    const leftRole: CompareSideRole = this.sidesSwapped ? 'ours' : 'baseline';
+    const rightRole: CompareSideRole = this.sidesSwapped ? 'baseline' : 'ours';
+    l.innerHTML = policyOptionsHtml(leftRole, scenarioId);
+    r.innerHTML = policyOptionsHtml(rightRole, scenarioId);
+    setText(mustEl('v3-left-policy-label'), this.sidesSwapped ? '左实例策略（自研新算法）' : '左实例策略（普通对照算法）');
+    setText(mustEl('v3-right-policy-label'), this.sidesSwapped ? '右实例策略（普通对照算法）' : '右实例策略（自研新算法）');
+    l.value = this.sidesSwapped ? oursPolicy : baselinePolicy;
+    r.value = this.sidesSwapped ? baselinePolicy : oursPolicy;
+    mustEl<HTMLSelectElement>('view3-scenario').value = scenarioId;
+    mustEl<HTMLSelectElement>('view3-compare-preset').value = presetValue;
+    mustEl<HTMLSelectElement>('view3-modal-preset').value = presetValue;
+    if (presetValue !== 'custom') this.activePresetId = presetValue;
+    const ruleNote = mustEl('v3-rule-note');
+    ruleNote.dataset.state = noteOverride?.state ?? 'info';
+    setText(ruleNote, noteOverride?.text ?? SCENARIO_COMPARE_RULES[scenarioId].ruleNotice);
+  }
+
+  // 一键应用选中的标准固化对比方案（重置互换态并加载固化推荐场景/策略组合）
+  private applyStandardPreset(presetId: StandardComparePresetId): void {
+    const preset = getStandardComparePreset(presetId);
+    this.activePresetId = preset.id;
+    this.sidesSwapped = false;
+    mustEl<HTMLInputElement>('view3-duration').value = String(preset.recommendedTicks);
+    this.syncDropdownsForScenario(preset.scenarioId, preset.baselinePolicy, preset.oursPolicy, preset.id);
+    this.reloadCompare();
   }
 
   // 按 METRIC_ROWS 一次性创建对比表全部指标行骨架，缓存四个数据单元格节点以便后续只改文本不重排 DOM
@@ -385,28 +472,67 @@ export class CompareView {
   }
 
   private bindEvents(): void {
-    // 左策略或右策略下拉框发生变更：立即按新策略组合重新加载同场景同种子的双实例
-    const policyIds = ['view3-left-policy', 'view3-right-policy'];
-    for (const id of policyIds) {
+    // 一键选择固有标准方案（工具栏与弹窗两个选择器保持联动，点选“自主微调”打开设置弹窗）
+    const toolbarPreset = mustEl<HTMLSelectElement>('view3-compare-preset');
+    const modalPreset = mustEl<HTMLSelectElement>('view3-modal-preset');
+    const handlePresetSelect = (raw: string): void => {
+      if (raw === 'custom') {
+        mustEl('v3-settings-modal').hidden = false;
+        toolbarPreset.value = modalPreset.value;
+        return;
+      }
+      this.applyStandardPreset(raw as StandardComparePresetId);
+    };
+    toolbarPreset.addEventListener('change', () => handlePresetSelect(toolbarPreset.value));
+    modalPreset.addEventListener('change', () => handlePresetSelect(modalPreset.value));
+
+    // 左策略、右策略或对比场景发生自主微调：均先过 resolveCompareSelection 判定可比性，
+    // 可比则按用户所选运行，不可比则自动回退对应固有方案并提示原因。
+    for (const id of ['view3-left-policy', 'view3-right-policy', 'view3-scenario']) {
       mustEl<HTMLSelectElement>(id).addEventListener('change', () => this.reloadCompare());
     }
-    // 场景下拉框变更：按新场景重新生成外部到达计划 ScenarioPlan 并复位双实例
-    mustEl<HTMLSelectElement>('view3-scenario').addEventListener('change', () => {
-      this.reloadCompare();
-    });
     // 随机种子输入框变更（失焦或回车确认）：按新种子重新生成计划并复位双实例
     mustEl<HTMLInputElement>('view3-seed').addEventListener('change', () => {
       this.reloadCompare();
     });
-    // 点击“互换左右”：交换左右策略下拉框的值后重新加载同一 ScenarioPlan，并弹出互换结果提示
+    // 仿真总时长输入或快捷预设变更：双向同步输入框与预设下拉并重装载双实例
+    const durationInput = mustEl<HTMLInputElement>('view3-duration');
+    const durationPreset = mustEl<HTMLSelectElement>('view3-duration-preset');
+    durationInput.addEventListener('change', () => {
+      const val = Number.parseInt(durationInput.value, 10);
+      const hasPreset = Array.from(durationPreset.options).some((o) => o.value === String(val));
+      durationPreset.value = hasPreset ? String(val) : 'custom';
+      this.reloadCompare();
+    });
+    durationPreset.addEventListener('change', () => {
+      if (durationPreset.value === 'custom') {
+        durationInput.focus();
+        durationInput.select();
+        return;
+      }
+      durationInput.value = durationPreset.value;
+      this.reloadCompare();
+    });
+    // 推进倍速切换按钮（1x -> 3x -> 10x 循环），方便快速观察 40,000~100,000 tick 长周期演化
+    mustEl<HTMLButtonElement>('btn-v3-speed').addEventListener('click', (ev) => {
+      const order: readonly (1 | 3 | 10)[] = [1, 3, 10];
+      const next = order[(order.indexOf(this.speedMultiplier) + 1) % order.length] ?? 1;
+      this.speedMultiplier = next;
+      setText(ev.currentTarget as HTMLButtonElement, `⚡ ${next}x`);
+    });
+    // 点击“互换”：在保持当前场景可比池的前提下对调左右显示位置与标签，再交叉赋回选中值并重跑
     mustEl<HTMLButtonElement>('btn-swap').addEventListener('click', () => {
       const l = mustEl<HTMLSelectElement>('view3-left-policy');
       const r = mustEl<HTMLSelectElement>('view3-right-policy');
-      const tmp = l.value;
-      l.value = r.value;
-      r.value = tmp;
+      const prevLeft = l.value as PolicyGroupId;
+      const prevRight = r.value as PolicyGroupId;
+      this.sidesSwapped = !this.sidesSwapped;
+      const baseline = this.sidesSwapped ? prevLeft : prevRight;
+      const ours = this.sidesSwapped ? prevRight : prevLeft;
+      const presetVal = (mustEl<HTMLSelectElement>('view3-compare-preset').value || this.activePresetId) as ComparePresetSelectValue;
+      this.syncDropdownsForScenario(this.scenarioId as CompareScenarioId, baseline, ours, presetVal);
       this.reloadCompare();
-      showGlobalToast(`已互换左右策略并重新加载同一 ScenarioPlan：左 ${l.value} / 右 ${r.value}`, 'info');
+      showGlobalToast(`已互换左右显示位置：左 ${l.value} / 右 ${r.value}`, 'info');
     });
     // 点击“加载并复位”：按当前工具栏配置重置双实例并清空历史采样曲线
     mustEl<HTMLButtonElement>('btn-v3-reset').addEventListener('click', () => {
@@ -448,20 +574,16 @@ export class CompareView {
       if (event.key === 'Escape' && !v3Modal.hidden) v3Modal.hidden = true;
     });
 
-    // 曲线图 vs 对比明细表 vs 离线页置换六算法实验 标签页切换
+    // 曲线图 vs 对比明细表 标签页切换
     const tabCharts = mustEl('tab-v3-charts');
     const tabTable = mustEl('tab-v3-table');
-    const tabReplacement = mustEl('tab-v3-replacement');
     const paneCharts = mustEl('v3-pane-charts');
     const paneTable = mustEl('v3-pane-table');
-    const paneReplacement = mustEl('v3-pane-replacement');
-    const activateSubtab = (which: 'charts' | 'table' | 'replacement'): void => {
+    const activateSubtab = (which: 'charts' | 'table'): void => {
       tabCharts.classList.toggle('active', which === 'charts');
       tabTable.classList.toggle('active', which === 'table');
-      tabReplacement.classList.toggle('active', which === 'replacement');
       paneCharts.hidden = which !== 'charts';
       paneTable.hidden = which !== 'table';
-      paneReplacement.hidden = which !== 'replacement';
     };
     tabCharts.addEventListener('click', () => {
       activateSubtab('charts');
@@ -470,26 +592,6 @@ export class CompareView {
     });
     tabTable.addEventListener('click', () => {
       activateSubtab('table');
-    });
-    tabReplacement.addEventListener('click', () => {
-      activateSubtab('replacement');
-    });
-
-    // 离线页置换实验控件绑定：预设切换、运行按钮、切换轨迹算法
-    const prPreset = mustEl<HTMLSelectElement>('pr-preset-select');
-    prPreset.addEventListener('change', () => {
-      const opt = prPreset.selectedOptions[0];
-      if (!opt) return;
-      mustEl<HTMLInputElement>('pr-seq-input').value = opt.value;
-      const framesAttr = opt.dataset.frames;
-      if (framesAttr) mustEl<HTMLInputElement>('pr-frames-input').value = framesAttr;
-      this.runPageReplacementLab();
-    });
-    mustEl<HTMLButtonElement>('btn-pr-run').addEventListener('click', () => {
-      this.runPageReplacementLab();
-    });
-    mustEl<HTMLSelectElement>('pr-trace-policy').addEventListener('change', () => {
-      this.renderPageReplacementTrace();
     });
   }
 
@@ -501,27 +603,70 @@ export class CompareView {
     btn.dataset.running = this.v3Running ? 'true' : 'false';
   }
 
-  // 重新加载左右对比：读取并收敛工具栏参数，构建唯一 ScenarioPlan 供左右两个内核共享，清空历史并回到 t=0
+  // 重新加载左右对比：先通过 resolveCompareSelection 仲裁所选组合是否具备可比性，
+  // 有可比性则按所选执行并裁剪下拉池，无可比性则回退固有标准方案并提示原因，确保一键预设与自主微调零冲突。
   reloadCompare(initial = false): void {
-    // 策略下拉框为空时回退默认 G1_FF / G4_OURS；场景编号不在合法集合内时回退 S2
-    const leftPolicy = mustEl<HTMLSelectElement>('view3-left-policy').value || 'G1_FF';
-    const rightPolicy = mustEl<HTMLSelectElement>('view3-right-policy').value || 'G4_OURS';
-    const sidRaw = mustEl<HTMLSelectElement>('view3-scenario').value as ScenarioId;
-    const scenarioId: ScenarioId = SCENARIO_IDS.includes(sidRaw) ? sidRaw : 'S2';
+    const rawLeft = (mustEl<HTMLSelectElement>('view3-left-policy').value || (this.sidesSwapped ? 'G4_OURS' : 'G1_FF')) as PolicyGroupId;
+    const rawRight = (mustEl<HTMLSelectElement>('view3-right-policy').value || (this.sidesSwapped ? 'G1_FF' : 'G4_OURS')) as PolicyGroupId;
+    const baselineCandidate = this.sidesSwapped ? rawRight : rawLeft;
+    const oursCandidate = this.sidesSwapped ? rawLeft : rawRight;
+    const rawScenario = mustEl<HTMLSelectElement>('view3-scenario').value || 'S2';
+    const durRaw = Number.parseInt(mustEl<HTMLInputElement>('view3-duration').value, 10);
+
+    const resolved = resolveCompareSelection({
+      scenarioId: rawScenario,
+      baselinePolicy: baselineCandidate,
+      oursPolicy: oursCandidate,
+      durationTicks: Number.isFinite(durRaw) ? durRaw : DURATION_TICKS,
+      fallbackPresetId: this.activePresetId,
+    });
+
+    if (resolved.usedFallback) {
+      // 不可比回退到标准固有方案时同步恢复“左对照 / 右自研”的标准方向；拦截详情只展示在设置弹窗 #v3-rule-note 中，不再右下角刷屏弹窗
+      this.sidesSwapped = false;
+    }
+
+    const preset = getStandardComparePreset(resolved.presetValue as StandardComparePresetId);
+    const noteOverride = resolved.usedFallback && !initial
+      ? {
+          state: 'warning' as const,
+          text: `已拦截不可比组合：${resolved.fallbackReason ?? ''}，已自动按「${preset.shortLabel}」（${resolved.baselinePolicy} vs ${resolved.oursPolicy}）运行。`,
+        }
+      : undefined;
+    // 复用同一辅助方法同步当前场景对应的下拉选项池（保留并标注无对比意义项）及规则说明状态
+    this.syncDropdownsForScenario(
+      resolved.scenarioId,
+      resolved.baselinePolicy,
+      resolved.oursPolicy,
+      resolved.presetValue,
+      noteOverride,
+    );
+
+    const scenarioId = resolved.scenarioId;
+    const leftPolicy = this.sidesSwapped ? resolved.oursPolicy : resolved.baselinePolicy;
+    const rightPolicy = this.sidesSwapped ? resolved.baselinePolicy : resolved.oursPolicy;
+    const targetDuration = resolved.durationTicks;
+
     // 解析种子为非负整数：非法输入（NaN 或负数）回退默认 42，并把校验后的值回写到种子输入框
     const seedVal = Number.parseInt(mustEl<HTMLInputElement>('view3-seed').value, 10);
     const seed = Number.isFinite(seedVal) && seedVal >= 0 ? seedVal : 42;
     mustEl<HTMLInputElement>('view3-seed').value = String(seed);
-    mustEl<HTMLSelectElement>('view3-scenario').value = scenarioId;
+    mustEl<HTMLInputElement>('view3-duration').value = String(targetDuration);
+    const durPresetEl = mustEl<HTMLSelectElement>('view3-duration-preset');
+    durPresetEl.value = Array.from(durPresetEl.options).some((o) => o.value === String(targetDuration))
+      ? String(targetDuration)
+      : 'custom';
     // 把校验后的场景与种子保存到实例字段，后续导出 CSV 配置摘要与文件名时直接使用
     this.scenarioId = scenarioId;
     this.seed = seed;
-    setText(mustEl('v3-cfg-summary'), `${leftPolicy} vs ${rightPolicy} · ${scenarioId} · seed=${seed}`);
-
-    // 固定 8 核、RR 调度、开启后台守护，保证左右唯一变量是策略组；对比总时长取自该场景的 ScenarioPlan
+    // 固定 8 核、RR 调度、开启后台守护，保证左右唯一变量是策略组；对比总时长按用户设置传入 buildScenarioPlan
     const cpuCount = 8;
-    const plan = buildScenarioPlan(scenarioId, seed);
+    const plan = buildScenarioPlan(scenarioId, seed, { durationTicks: targetDuration });
     this.durationTicks = plan.durationTicks || DURATION_TICKS;
+    setText(mustEl('v3-duration-total'), String(this.durationTicks));
+    setText(mustEl('v3-cfg-summary'), `${leftPolicy} vs ${rightPolicy} · ${scenarioId} · seed=${seed} · ${this.durationTicks}t`);
+    // 在图表顶栏精准说明当前场景的核心比较焦点
+    setText(mustEl('v3-charts-hint'), `${SCENARIO_COMPARE_RULES[scenarioId].focusSummary} · 点击图例可显隐`);
     // 左右两个 Kernel 实例仅在 policyGroup 上不同，种子、核数、调度器与后台守护开关完全一致
     this.leftKernel = new Kernel({
       rootSeed: seed,
@@ -570,10 +715,11 @@ export class CompareView {
     this.recordSample(forceSample);
   }
 
-  // 记录一条时间序列采样：非强制模式距上次采样不足 SAMPLE_STEP(25) tick 时跳过；严格从 MetricsSnapshot 读取指标不直触 memory 内部对象
+  // 记录一条时间序列采样：随总时长动态放大采样步长保证全周期 <= MAX_SAMPLES(1000) 且不丢弃早期曲线；严格从 MetricsSnapshot 读数
   private recordSample(force: boolean): void {
     const tick = this.leftKernel.tick;
-    if (!force && tick - this.lastSampleTick < SAMPLE_STEP) return;
+    const sampleStep = Math.max(SAMPLE_STEP, Math.ceil(this.durationTicks / MAX_SAMPLES));
+    if (!force && tick - this.lastSampleTick < sampleStep) return;
     const lm = this.leftKernel.getMetricsSnapshot();
     const rm = this.rightKernel.getMetricsSnapshot();
     // 把当前 tick 与左右两侧的 FreePool、半满率、准入率、OOM、完成批次、Slab 归还打包压入样本数组
@@ -591,6 +737,10 @@ export class CompareView {
       rightCompleted: rm.completedTaskCount,
       leftSlab: lm.slabPagesRecycled,
       rightSlab: rm.slabPagesRecycled,
+      leftStranded: Math.round(lm.meanStrandedBytes),
+      rightStranded: Math.round(rm.meanStrandedBytes),
+      leftMoved: lm.movedSlots,
+      rightMoved: rm.movedSlots,
     });
     this.lastSampleTick = tick;
     // 样本总数超过 MAX_SAMPLES(1000) 时从头部剔除最旧样本，限制长时间运行的内存占用
@@ -625,21 +775,19 @@ export class CompareView {
       host.appendChild(el('span', 'muted', '当前值读数：'));
     }
     // 各图读数颜色与对应 ECharts 序列颜色严格一致（同图内各不相同）
-    addItem('v3-legend-1', 'c1-l', CHART_COLORS.orange, `${leftName} FreePool`);
-    addItem('v3-legend-1', 'c1-r', CHART_COLORS.blue, `${rightName} FreePool`);
+    addItem('v3-legend-1', 'c1-l', CHART_COLORS.orange, `${leftName} Slab 归还`);
+    addItem('v3-legend-1', 'c1-r', CHART_COLORS.blue, `${rightName} Slab 归还`);
 
-    addItem('v3-legend-2', 'c2-la', CHART_COLORS.orange, `${leftName} 准入`);
-    addItem('v3-legend-2', 'c2-ra', CHART_COLORS.blue, `${rightName} 准入`);
-    addItem('v3-legend-2', 'c2-lr', CHART_COLORS.purple, '左半满');
-    addItem('v3-legend-2', 'c2-rr', CHART_COLORS.green, '右半满');
+    addItem('v3-legend-2', 'c2-lr', CHART_COLORS.orange, `${leftName} 半满率`);
+    addItem('v3-legend-2', 'c2-rr', CHART_COLORS.blue, `${rightName} 半满率`);
 
-    addItem('v3-legend-3', 'c3-lo', CHART_COLORS.orange, `${leftName} OOM`);
-    addItem('v3-legend-3', 'c3-ro', CHART_COLORS.blue, `${rightName} OOM`);
-    addItem('v3-legend-3', 'c3-lc', CHART_COLORS.purple, '左完成批次');
-    addItem('v3-legend-3', 'c3-rc', CHART_COLORS.green, '右完成批次');
+    addItem('v3-legend-3', 'c3-ls', CHART_COLORS.orange, `${leftName} 滞留字节`);
+    addItem('v3-legend-3', 'c3-rs', CHART_COLORS.blue, `${rightName} 滞留字节`);
 
-    addItem('v3-legend-4', 'c4-l', CHART_COLORS.orange, `${leftName} Slab 归还`);
-    addItem('v3-legend-4', 'c4-r', CHART_COLORS.blue, `${rightName} Slab 归还`);
+    addItem('v3-legend-4', 'c4-lm', CHART_COLORS.orange, `${leftName} 合并搬移`);
+    addItem('v3-legend-4', 'c4-rm', CHART_COLORS.blue, `${rightName} 合并搬移`);
+    addItem('v3-legend-4', 'c4-lo', CHART_COLORS.purple, '左 OOM');
+    addItem('v3-legend-4', 'c4-ro', CHART_COLORS.green, '右 OOM');
 
     // 同步刷新对比表表头文本为“左侧/右侧 + 策略短标签 + 策略组编号”
     const leftPreset = getPolicyPreset(this.leftKernel.getConfig().policyGroup);
@@ -652,26 +800,22 @@ export class CompareView {
   private refreshLegendsCurrentValues(): void {
     const mL = this.leftKernel.getMetricsSnapshot();
     const mR = this.rightKernel.getMetricsSnapshot();
-    const fL = mL.freePoolFrames;
-    const fR = mR.freePoolFrames;
     // 内部小工具：按图例 key 找到缓存节点，把 base 前缀与新后缀拼在一起写入文本
     const setL = (key: string, suffix: string): void => {
       const item = this.legendNodes.get(key);
       if (item) setText(item.value, `${item.base}: ${suffix}`);
     };
-    // 依次刷新 12 个图例项的实时数值后缀：图 1 FreePool、图 2 准入/半满百分比、图 3 OOM/完成数、图 4 Slab 归还
-    setL('c1-l', `${fL} 片`);
-    setL('c1-r', `${fR} 片`);
-    setL('c2-la', `${(mL.admissionRatePermille / 10).toFixed(1)}%`);
-    setL('c2-ra', `${(mR.admissionRatePermille / 10).toFixed(1)}%`);
+    // 依次刷新 10 个图例项实时数值：图 1 Slab 归还、图 2 半满率、图 3 平均滞留字节、图 4 合并搬移 & OOM
+    setL('c1-l', `${mL.slabPagesRecycled}`);
+    setL('c1-r', `${mR.slabPagesRecycled}`);
     setL('c2-lr', `${(mL.retainedPagePermille / 10).toFixed(1)}%`);
     setL('c2-rr', `${(mR.retainedPagePermille / 10).toFixed(1)}%`);
-    setL('c3-lo', `${mL.oomRejectCount}`);
-    setL('c3-ro', `${mR.oomRejectCount}`);
-    setL('c3-lc', `${mL.completedTaskCount}`);
-    setL('c3-rc', `${mR.completedTaskCount}`);
-    setL('c4-l', `${mL.slabPagesRecycled}`);
-    setL('c4-r', `${mR.slabPagesRecycled}`);
+    setL('c3-ls', `${Math.round(mL.meanStrandedBytes)} B`);
+    setL('c3-rs', `${Math.round(mR.meanStrandedBytes)} B`);
+    setL('c4-lm', `${mL.movedSlots}`);
+    setL('c4-rm', `${mR.movedSlots}`);
+    setL('c4-lo', `${mL.oomRejectCount}`);
+    setL('c4-ro', `${mR.oomRejectCount}`);
   }
 
   // 刷新左右小矩阵卡片信息、两张物理页小矩阵、进度条提示、对比表与图例数值，可选一并重绘四张曲线图
@@ -707,8 +851,15 @@ export class CompareView {
     mustEl('v3-left-card').dataset.policy = leftSnap.config.policyGroup;
     mustEl('v3-right-card').dataset.policy = rightSnap.config.policyGroup;
 
-    // 固定 scale=1、pan=0、ts=0 绘制左右两张小矩阵：关闭缩放平移与动效偏移，保证两边视图严格同尺度对比
-    drawMatrix(mustEl<HTMLCanvasElement>('v3-left-matrix'), {
+    // 固定 scale=1、pan=0、ts=0 绘制左右两张小矩阵：关闭缩放平移与动效偏移，
+    // 且显式传递容器尺寸提示（View3 隐藏初始化时若不传会回退 480px，导致 140×140 盒子只裁出中间空闲区而看不到前几行占用页）。
+    const calcMiniSize = (canvas: HTMLCanvasElement): number => {
+      const w = canvas.parentElement?.clientWidth ?? 0;
+      return w > 24 ? Math.min(152, Math.max(80, w - 4)) : 136;
+    };
+    const leftCanvas = mustEl<HTMLCanvasElement>('v3-left-matrix');
+    const rightCanvas = mustEl<HTMLCanvasElement>('v3-right-matrix');
+    drawMatrix(leftCanvas, {
       snap: leftSnap.memory,
       zones: leftSnap.zoneConfigs,
       totalFrames: leftSnap.memory.zoneIndex.length,
@@ -717,8 +868,9 @@ export class CompareView {
       panY: 0,
       ts: 0,
       showFlags: true,
+      cssSizeHint: calcMiniSize(leftCanvas),
     });
-    drawMatrix(mustEl<HTMLCanvasElement>('v3-right-matrix'), {
+    drawMatrix(rightCanvas, {
       snap: rightSnap.memory,
       zones: rightSnap.zoneConfigs,
       totalFrames: rightSnap.memory.zoneIndex.length,
@@ -727,6 +879,7 @@ export class CompareView {
       panY: 0,
       ts: 0,
       showFlags: true,
+      cssSizeHint: calcMiniSize(rightCanvas),
     });
 
     // 更新 tick 数字、进度组件的悬浮提示 title 以及 dataset.tick / dataset.synced 同步状态标记
@@ -799,95 +952,17 @@ export class CompareView {
     }
   }
 
-  // 运行纯离线经典页置换六算法对比实验并渲染摘要对比表及逐步轨迹
-  private runPageReplacementLab(): void {
-    const rawSeq = mustEl<HTMLInputElement>('pr-seq-input').value;
-    const tokens = rawSeq.split(/[\s,，;；]+/).map((s) => s.trim()).filter((s) => s.length > 0);
-    const refs: number[] = [];
-    for (const tok of tokens) {
-      const n = Number(tok);
-      if (!Number.isSafeInteger(n) || n < 0) {
-        showGlobalToast(`页号序列包含非法项 "${tok}"，请输入非负整数并用逗号或空格分隔`, 'warning');
-        return;
-      }
-      refs.push(n);
-    }
-    const rawFrames = Number.parseInt(mustEl<HTMLInputElement>('pr-frames-input').value, 10);
-    const frameCount = Number.isInteger(rawFrames) && rawFrames >= 1 ? Math.min(16, rawFrames) : 3;
-    mustEl<HTMLInputElement>('pr-frames-input').value = String(frameCount);
-
-    const results = PAGE_REPLACEMENT_POLICIES.map((pol) => simulatePageReplacement(refs, frameCount, pol));
-    this.lastPrResults = results;
-    setText(mustEl('pr-summary-meta'), `引用长度 ${refs.length} · 物理框数 ${frameCount}`);
-
-    const tbody = mustEl('pr-summary-body');
-    tbody.replaceChildren();
-    const minFaults = results.reduce((acc, r) => Math.min(acc, r.faults), Number.POSITIVE_INFINITY);
-    const selectedTracePolicy = mustEl<HTMLSelectElement>('pr-trace-policy').value as PageReplacementPolicy;
-
-    for (const res of results) {
-      const tr = el('tr');
-      if (res.policy === selectedTracePolicy) tr.classList.add('row-current');
-      tr.style.cursor = 'pointer';
-      tr.title = '点击查看该算法的逐步装入与淘汰轨迹';
-      tr.addEventListener('click', () => {
-        mustEl<HTMLSelectElement>('pr-trace-policy').value = res.policy;
-        this.renderPageReplacementTrace();
-        for (const row of Array.from(tbody.children)) {
-          row.classList.toggle('row-current', row === tr);
-        }
-      });
-
-      const isOpt = isOfflinePageReplacementPolicy(res.policy);
-      const hitRatePermille = res.references === 0 ? 0 : 1000 - res.faultRatePermille;
-      const algoTd = el('td', 'mono', res.policy);
-      const attrTd = el('td');
-      attrTd.appendChild(el('span', isOpt ? 'tag-badge' : 'model-badge', isOpt ? '离线理论参考' : '在线算法'));
-      const hitsTd = el('td', 'mono', String(res.hits));
-      const faultsTd = el('td', 'mono', `${res.faults}${res.faults === minFaults && res.references > 0 ? ' ★' : ''}`);
-      const evictsTd = el('td', 'mono', String(res.evictions));
-      const faultRateTd = el('td', 'mono', `${(res.faultRatePermille / 10).toFixed(1)}%`);
-      const hitRateTd = el('td', 'mono', `${(hitRatePermille / 10).toFixed(1)}%`);
-      tr.append(algoTd, attrTd, hitsTd, faultsTd, evictsTd, faultRateTd, hitRateTd);
-      tbody.appendChild(tr);
-    }
-    this.renderPageReplacementTrace();
-  }
-
-  // 根据所选算法渲染逐步装入与淘汰轨迹明细
-  private renderPageReplacementTrace(): void {
-    const policy = mustEl<HTMLSelectElement>('pr-trace-policy').value as PageReplacementPolicy;
-    const found = this.lastPrResults.find((r) => r.policy === policy) ?? this.lastPrResults[0];
-    const tbody = mustEl('pr-trace-body');
-    tbody.replaceChildren();
-    if (!found) {
-      setText(mustEl('pr-trace-title'), '逐步装入与淘汰轨迹');
-      return;
-    }
-    const isOpt = isOfflinePageReplacementPolicy(found.policy);
-    setText(
-      mustEl('pr-trace-title'),
-      `${found.policy}${isOpt ? '（离线理论参考）' : ''} 逐步轨迹 · 命中 ${found.hits} / 缺页 ${found.faults}`,
-    );
-    for (const step of found.trace) {
-      const tr = el('tr');
-      tr.appendChild(el('td', 'mono', String(step.index)));
-      tr.appendChild(el('td', 'mono', String(step.page)));
-      const resTd = el('td');
-      resTd.appendChild(el('span', `state-pill ${step.hit ? 'state-RUNNING' : 'state-NEW'}`, step.hit ? '命中' : '缺页'));
-      tr.appendChild(resTd);
-      tr.appendChild(el('td', 'mono', step.victim === null ? '—' : `淘汰 ${step.victim}`));
-      tr.appendChild(el('td', 'mono', `[${step.frames.join(', ')}]`));
-      tbody.appendChild(tr);
-    }
-  }
-
   // 构建单张 ECharts 折线图配置：原生 legend 支持点击显隐线条，动画关闭保证实时刷新平稳，序列颜色严格唯一
   private buildEChartOption(
     s: readonly CompareSample[],
     xMax: number,
-    specs: ReadonlyArray<{ name: string; color: string; rightAxis?: boolean; dashed?: boolean; pick: (p: CompareSample) => number }>,
-    opt: { leftMin?: number; leftMax?: number; rightMin?: number; rightMax?: number; fmt: (v: number) => string },
+    specs: ReadonlyArray<{ name: string; color: string; rightAxis?: boolean; dashed?: boolean; width?: number; pick: (p: CompareSample) => number }>,
+    opt: {
+      leftMin?: number; leftMax?: number; rightMin?: number; rightMax?: number;
+      leftMinInterval?: number; rightMinInterval?: number;
+      leftAxisFmt?: (v: number) => string; rightAxisFmt?: (v: number) => string;
+      fmt: (v: number) => string;
+    },
   ): EChartsCoreOption {
     const colors = specs.map((sp) => sp.color);
     // 硬校验：同一图内不得出现两个相同颜色的序列（小写归一后比较十六进制色值）
@@ -896,25 +971,31 @@ export class CompareView {
     }
     const hasRight = specs.some((sp) => sp.rightAxis);
 
+    const leftAxisLabel: Record<string, unknown> = { color: '#475569', fontSize: 10 };
+    if (opt.leftAxisFmt) leftAxisLabel.formatter = opt.leftAxisFmt;
     const leftAxis: Record<string, unknown> = {
       type: 'value',
       min: opt.leftMin ?? 0,
-      axisLabel: { color: '#475569', fontSize: 10 },
+      axisLabel: leftAxisLabel,
       axisLine: { show: true, lineStyle: { color: '#94A3B8' } },
       splitLine: { lineStyle: { color: '#E2E8F0' } },
     };
     if (opt.leftMax !== undefined) leftAxis.max = opt.leftMax;
+    if (opt.leftMinInterval !== undefined) leftAxis.minInterval = opt.leftMinInterval;
     const yAxis: Array<Record<string, unknown>> = [leftAxis];
     if (hasRight) {
+      const rightAxisLabel: Record<string, unknown> = { color: '#475569', fontSize: 10 };
+      if (opt.rightAxisFmt) rightAxisLabel.formatter = opt.rightAxisFmt;
       const rightAxis: Record<string, unknown> = {
         type: 'value',
         position: 'right',
         min: opt.rightMin ?? 0,
-        axisLabel: { color: '#475569', fontSize: 10 },
+        axisLabel: rightAxisLabel,
         axisLine: { show: true, lineStyle: { color: '#94A3B8' } },
         splitLine: { show: false },
       };
       if (opt.rightMax !== undefined) rightAxis.max = opt.rightMax;
+      if (opt.rightMinInterval !== undefined) rightAxis.minInterval = opt.rightMinInterval;
       yAxis.push(rightAxis);
     }
 
@@ -962,7 +1043,7 @@ export class CompareView {
         showSymbol: false,
         symbolSize: 4,
         smooth: false,
-        lineStyle: { width: 2, color: sp.color, type: sp.dashed ? ('dashed' as const) : ('solid' as const) },
+        lineStyle: { width: sp.width ?? 2, color: sp.color, type: sp.dashed ? ('dashed' as const) : ('solid' as const) },
         itemStyle: { color: sp.color },
         emphasis: { focus: 'none' as const, lineStyle: { width: 3 } },
         data: s.map((p) => [p.tick, sp.pick(p)]),
@@ -970,61 +1051,62 @@ export class CompareView {
     };
   }
 
-  // 用 ECharts 绘制四张时间序列曲线图；平时 merge 更新以保留用户点击图例设置的显隐状态，reload 时 notMerge 全量重置
+  // 用 ECharts 绘制四张高区分度对比曲线图（周转效率 / 半满碎片占比 / 时间平均滞留字节 / 主动合并搬移与 OOM 保底）
   private drawCharts(): void {
     this.ensureECharts();
     const s = this.samples;
     const tick = this.leftKernel.tick;
     const xMax = Math.max(this.durationTicks, tick, s.at(-1)?.tick ?? 0);
-    const totalFrames = this.leftKernel.getConfig().totalFrames;
     const intFmt = (v: number): string => String(Math.round(v));
+    const compactNumFmt = (v: number): string => (v >= 1000 ? `${Number((v / 1000).toFixed(1))}k` : String(Math.round(v)));
 
-    // 图 1：左橙右蓝两种颜色（FreePool 水位）
+    // 图 1：Slab 整片归还次数（越快腾空归还越高）
     const opt1 = this.buildEChartOption(
       s,
       xMax,
       [
-        { name: '左 FreePool', color: CHART_COLORS.orange, pick: (p) => p.leftFree },
-        { name: '右 FreePool', color: CHART_COLORS.blue, pick: (p) => p.rightFree },
+        { name: '左 Slab 归还', color: CHART_COLORS.orange, width: 3.2, pick: (p) => p.leftSlab },
+        { name: '右 Slab 归还', color: CHART_COLORS.blue, width: 2.2, pick: (p) => p.rightSlab },
       ],
-      { leftMin: 0, leftMax: totalFrames, fmt: intFmt },
+      { leftMin: 0, leftMinInterval: 1, leftAxisFmt: compactNumFmt, fmt: intFmt },
     );
 
-    // 图 2：准入与半满共 4 条线，颜色依次橙、蓝、紫、绿，同图严格四色互不相同（实线准入 / 虚线半满）
+    // 图 2：半满滞留页比例（去掉 100% 准入率压扁效应，自适应纵轴直观展现浪潮下普通方案半满激增与本方案稳定压低）
     const opt2 = this.buildEChartOption(
       s,
       xMax,
       [
-        { name: '左准入率', color: CHART_COLORS.orange, pick: (p) => p.leftAdmission / 10 },
-        { name: '右准入率', color: CHART_COLORS.blue, pick: (p) => p.rightAdmission / 10 },
-        { name: '左半满率', color: CHART_COLORS.purple, dashed: true, pick: (p) => p.leftRetained / 10 },
-        { name: '右半满率', color: CHART_COLORS.green, dashed: true, pick: (p) => p.rightRetained / 10 },
+        { name: '左半满率', color: CHART_COLORS.orange, width: 2.8, pick: (p) => p.leftRetained / 10 },
+        { name: '右半满率', color: CHART_COLORS.blue, width: 2.2, pick: (p) => p.rightRetained / 10 },
       ],
-      { leftMin: 0, leftMax: 100, fmt: (v) => `${v.toFixed(1)}%` },
+      { leftMin: 0, leftMinInterval: 5, leftAxisFmt: (v) => `${Math.round(v)}%`, fmt: (v) => `${v.toFixed(1)}%` },
     );
 
-    // 图 3：双纵轴共 4 条线，颜色依次橙、蓝、紫、绿，同图严格四色互不相同（左轴 OOM / 右轴完成批次）
+    // 图 3：时间平均滞留字节 meanStrandedBytes（越低越省内部碎片空间）
     const opt3 = this.buildEChartOption(
       s,
       xMax,
       [
-        { name: '左 OOM', color: CHART_COLORS.orange, pick: (p) => p.leftOom },
-        { name: '右 OOM', color: CHART_COLORS.blue, pick: (p) => p.rightOom },
-        { name: '左完成批次', color: CHART_COLORS.purple, rightAxis: true, pick: (p) => p.leftCompleted },
-        { name: '右完成批次', color: CHART_COLORS.green, rightAxis: true, pick: (p) => p.rightCompleted },
+        { name: '左 滞留字节', color: CHART_COLORS.orange, width: 3.0, pick: (p) => p.leftStranded },
+        { name: '右 滞留字节', color: CHART_COLORS.blue, width: 2.2, pick: (p) => p.rightStranded },
       ],
-      { leftMin: 0, rightMin: 0, fmt: intFmt },
+      { leftMin: 0, leftMinInterval: 1, leftAxisFmt: compactNumFmt, fmt: (v) => `${Math.round(v)} B` },
     );
 
-    // 图 4：左橙右蓝两种颜色（Slab 整片归还次数）
+    // 图 4：主动合并搬移槽数（左轴，传统混放恒 0，G4 主动搬移腾空）与 OOM 拒绝（右轴，G3 固定配额雪崩 vs G4 零 OOM）
     const opt4 = this.buildEChartOption(
       s,
       xMax,
       [
-        { name: '左 Slab 归还', color: CHART_COLORS.orange, pick: (p) => p.leftSlab },
-        { name: '右 Slab 归还', color: CHART_COLORS.blue, pick: (p) => p.rightSlab },
+        { name: '左 合并搬移', color: CHART_COLORS.orange, width: 3.2, pick: (p) => p.leftMoved },
+        { name: '右 合并搬移', color: CHART_COLORS.blue, width: 2.2, pick: (p) => p.rightMoved },
+        { name: '左 OOM', color: CHART_COLORS.purple, dashed: true, rightAxis: true, width: 3.0, pick: (p) => p.leftOom },
+        { name: '右 OOM', color: CHART_COLORS.green, dashed: true, rightAxis: true, width: 1.6, pick: (p) => p.rightOom },
       ],
-      { leftMin: 0, fmt: intFmt },
+      {
+        leftMin: 0, rightMin: 0, leftMinInterval: 1, rightMinInterval: 1,
+        leftAxisFmt: compactNumFmt, rightAxisFmt: compactNumFmt, fmt: intFmt,
+      },
     );
 
     const options = [opt1, opt2, opt3, opt4];
@@ -1083,8 +1165,8 @@ export class CompareView {
       ['客观指标摘要', `左侧 ${lc.policyGroup}`, `右侧 ${rc.policyGroup}`, '差值（右-左，原始单位）', '相对变化 %'],
       ...this.buildSummaryCsvRows(),
       [],
-      // 第三段为历史采样时间序列标题说明行与 13 列字段表头（1 列 tick + 左右各 6 项指标）
-      ['历史采样时间序列（每 25 tick 采样，原始单位：帧片 / 千分比 ‰ / 次数）'],
+      // 第三段为历史采样时间序列标题说明行与 17 列字段表头（1 列 tick + 左右各 8 项指标）
+      ['历史采样时间序列（每 25 tick 采样，原始单位：帧片 / 千分比 ‰ / 字节 / 次数）'],
       [
         'tick',
         'left_free_pool_frames', 'right_free_pool_frames',
@@ -1093,14 +1175,17 @@ export class CompareView {
         'left_oom_reject_count', 'right_oom_reject_count',
         'left_completed_task_count', 'right_completed_task_count',
         'left_slab_pages_recycled', 'right_slab_pages_recycled',
+        'left_mean_stranded_bytes', 'right_mean_stranded_bytes',
+        'left_moved_slots', 'right_moved_slots',
       ],
     ];
-    // 把全部历史时间序列采样点逐行追加到 CSV 数据区（原始帧片 / 千分比 / 次数单位）
+    // 把全部历史时间序列采样点逐行追加到 CSV 数据区
     for (const p of this.samples) {
       rows.push([
         p.tick, p.leftFree, p.rightFree, p.leftRetained, p.rightRetained,
         p.leftAdmission, p.rightAdmission, p.leftOom, p.rightOom,
         p.leftCompleted, p.rightCompleted, p.leftSlab, p.rightSlab,
+        p.leftStranded, p.rightStranded, p.leftMoved, p.rightMoved,
       ]);
     }
     // 拼接 UTF-8 BOM 与 CSV 文本，优先走 Electron 原生另存为对话框，非 Electron 环境自动退化为浏览器下载
@@ -1129,11 +1214,15 @@ export class CompareView {
     if (!active) return;
     this.frameNo += 1;
     if (this.v3Running) {
-      // 帧间隔限制在 0~100ms 防后台切回大步跳变，把毫秒折算为 120 tick/s 的欠账后取整步进
-      this.tickDebt += (Math.min(100, Math.max(0, deltaMs)) * 120) / 1000;
-      // 取欠账的整数部分作为本帧步数并夹取单帧上限 60，避免低帧率时单帧追赶过多 tick 造成卡顿
+      // 帧间隔限制在 0~100ms 防后台切回大步跳变，把毫秒折算为 120 * 倍速 tick/s 的欠账后取整步进
+      this.tickDebt += (Math.min(100, Math.max(0, deltaMs)) * 120 * this.speedMultiplier) / 1000;
+      // 取欠账的整数部分作为本帧步数并按倍速设置合理单帧上限，兼顾高倍速流畅度与界面响应
+      const maxStepsPerFrame = 60 * this.speedMultiplier;
       let steps = Math.floor(this.tickDebt);
-      if (steps > 60) steps = 60;
+      if (steps > maxStepsPerFrame) steps = maxStepsPerFrame;
+      // 夹取本帧步数不超过剩余总时长，避免终点出现 100005 / 100000 之类轻微越界显示
+      const remaining = Math.max(0, this.durationTicks - this.leftKernel.tick);
+      if (steps > remaining) steps = remaining;
       if (steps >= 1) {
         // 扣除本次实际执行的整数步（Math.max 兜底确保欠账非负），小数余量累积到下一帧继续用
         this.tickDebt = Math.max(0, this.tickDebt - steps);

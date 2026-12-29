@@ -21,6 +21,9 @@ export interface ScenarioBuildOptions {
   arrivalRatePermille?: number;
   // 寿命比例千分比：1000 表示原始持有期不变，2000 表示持有期整体乘 2。
   lifeRatioPermille?: number;
+  // 可选目标对比总时长（tick）：省略或等于 20000 时严格保持契约基线不变；
+  // 显式指定（如 40000 / 60000 / 100000）时按场景周期确定性裁剪或延拓，保证外部到达与世界批次序列表达一致且零序号碰撞。
+  durationTicks?: number;
 }
 
 const SCENARIO_NAMES: Record<ScenarioId, string> = {
@@ -576,9 +579,93 @@ function buildCustom(rootSeed: number, options?: ScenarioBuildOptions): Scenario
   return plan;
 }
 
+// 按目标时长裁剪或周期延拓场景计划（仅在调用方显式请求非默认 20000 tick 时生效）：
+// - 缩短：保留 emitTick < target 的派生项与批次，并截断磁盘压力窗；
+// - 拉长：按基础周期重复投递负载，并对 arrivalSeq / 负向 logicalTaskOrdinal / siteCallOrdinalInTask 做单调不碰撞平移。
+function resizeScenarioPlanDuration(plan: ScenarioPlan, rawDuration: number | undefined): ScenarioPlan {
+  if (rawDuration === undefined || !Number.isFinite(rawDuration)) return plan;
+  const target = Math.max(1000, Math.min(200000, Math.floor(rawDuration)));
+  if (target === plan.durationTicks) return plan;
+
+  if (target < plan.durationTicks) {
+    plan.spawnPlan = plan.spawnPlan.filter((item) => item.emitTick < target);
+    plan.batchArrivalPlan = plan.batchArrivalPlan.filter((batch) => batch.emitTick < target);
+    plan.diskModifiers = plan.diskModifiers
+      .filter((mod) => mod.fromTick < target)
+      .map((mod) => ({ ...mod, toTick: Math.min(mod.toTick, target) }));
+    plan.durationTicks = target;
+    return plan;
+  }
+
+  const baseDuration = Math.max(1, plan.durationTicks);
+  const baseSpawn = plan.spawnPlan.slice();
+  const baseBatches = plan.batchArrivalPlan.slice();
+  const baseDisks = plan.diskModifiers.slice();
+
+  let maxSeq = -1;
+  for (const s of baseSpawn) {
+    if (s.arrivalSeq > maxSeq) maxSeq = s.arrivalSeq;
+  }
+  const seqStride = Math.max(100000, maxSeq + 1000);
+
+  let maxNegAbs = 0;
+  const siteOrdStride = new Map<string, number>();
+  for (const batch of baseBatches) {
+    const siteKey = `${batch.channelTag}|${batch.allocSiteId}`;
+    let nextOrd = siteOrdStride.get(siteKey) ?? 0;
+    for (const item of batch.items) {
+      const absOrd = Math.abs(item.logicalTaskOrdinal);
+      if (absOrd > maxNegAbs) maxNegAbs = absOrd;
+      if (item.siteCallOrdinalInTask + 1 > nextOrd) nextOrd = item.siteCallOrdinalInTask + 1;
+    }
+    siteOrdStride.set(siteKey, nextOrd);
+  }
+  const negStride = Math.max(100000, maxNegAbs + 1000);
+
+  for (let cycle = 1; cycle * baseDuration < target; cycle += 1) {
+    const offset = cycle * baseDuration;
+    for (const s of baseSpawn) {
+      const emitTick = s.emitTick + offset;
+      if (emitTick >= target) continue;
+      plan.spawnPlan.push({
+        ...s,
+        emitTick,
+        arrivalSeq: s.arrivalSeq + cycle * seqStride,
+      });
+    }
+    for (const batch of baseBatches) {
+      const emitTick = batch.emitTick + offset;
+      if (emitTick >= target) continue;
+      const ordShift = cycle * (siteOrdStride.get(`${batch.channelTag}|${batch.allocSiteId}`) ?? 0);
+      plan.batchArrivalPlan.push({
+        ...batch,
+        emitTick,
+        items: batch.items.map((item) => ({
+          ...item,
+          itemKey: `${emitTick}:c${cycle}:${item.itemKey}`,
+          logicalTaskOrdinal: item.logicalTaskOrdinal - cycle * negStride,
+          siteCallOrdinalInTask: item.siteCallOrdinalInTask + ordShift,
+        })),
+      });
+    }
+    for (const mod of baseDisks) {
+      const fromTick = mod.fromTick + offset;
+      if (fromTick >= target) continue;
+      plan.diskModifiers.push({
+        ...mod,
+        fromTick,
+        toTick: Math.min(target, mod.toTick + offset),
+      });
+    }
+  }
+
+  plan.durationTicks = target;
+  return plan;
+}
+
 export function buildScenarioPlan(id: ScenarioId, rootSeed: number, options?: ScenarioBuildOptions): ScenarioPlan {
   let plan: ScenarioPlan;
-  // 按场景 ID 分发到对应生成器；S3 拓扑固定无需种子；CUSTOM 内部已自行处理 options 并直接返回，避免重复应用缩放。
+  // 按场景 ID 分发到对应生成器；S3 拓扑固定无需种子；CUSTOM 内部已自行处理到达率/寿命缩放并返回前再按需调时长。
   switch (id) {
     case 'S1': plan = buildS1(rootSeed); break;
     case 'S2': plan = buildS2(rootSeed); break;
@@ -588,7 +675,7 @@ export function buildScenarioPlan(id: ScenarioId, rootSeed: number, options?: Sc
     case 'S6': plan = buildS6(rootSeed); break;
     case 'H-S1': plan = buildHS1(rootSeed); break;
     case 'H-S2': plan = buildHS2(rootSeed); break;
-    case 'CUSTOM': return buildCustom(rootSeed, options);
+    case 'CUSTOM': return resizeScenarioPlanDuration(buildCustom(rootSeed, options), options?.durationTicks);
   }
 
   // 冻结场景默认参数不受默认 1000 影响；显式传入非 1000 时对派生计划做确定性缩放。
@@ -612,6 +699,8 @@ export function buildScenarioPlan(id: ScenarioId, rootSeed: number, options?: Sc
       }
     }
   }
+  // 若外部指定了自定义对比总时长（如交互端延长观测至 40000~100000 tick），对计划执行确定性裁剪或延拓。
+  resizeScenarioPlanDuration(plan, options?.durationTicks);
   // 触发模板字典初始化校验（确保所有引用脚本存在）。
   const templates = getAllTemplates();
   // 汇总初始进程主脚本、初始线程脚本、派生计划脚本三处引用做存在性检查（世界批次走站点号锚点，由装载期保证模板存在）。

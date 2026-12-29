@@ -261,11 +261,13 @@ export interface DrawMatrixOptions {
   flows?: readonly CompactFlow[];
   highlightPfn?: number;
   showFlags?: boolean;
+  // 显式指定目标画布 CSS 边长；容器处于 hidden 态时用此提示避免回退到默认 480px 导致迷你矩阵被居中裁剪。
+  cssSizeHint?: number;
 }
 
 // 绘制物理页片染色矩阵主入口：铺底色、按优先级填色、叠加标志纹理、动效与悬停框。
 export function drawMatrix(canvas: HTMLCanvasElement, options: DrawMatrixOptions): MatrixGeometry {
-  const { ctx, sizeCss } = prepareSquareCanvas(canvas);
+  const { ctx, sizeCss } = prepareSquareCanvas(canvas, options.cssSizeHint);
   const g = getMatrixGeometry(options.totalFrames, sizeCss, options.scale, options.panX, options.panY);
   const { snap, zones } = options;
   // showFlags 默认开启，显式传 false 才关闭斜线与角标。
