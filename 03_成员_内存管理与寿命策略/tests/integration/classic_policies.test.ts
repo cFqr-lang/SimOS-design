@@ -13,6 +13,7 @@ import {
 } from '../../src/core/memory';
 import {
   pickBestFitPage, pickFirstFitPage, pickNextFitPage, pickQuickFitPage, pickWorstFitPage,
+  pickLifetimePage,
 } from '../../src/core/memory/slab';
 import { MetricsSampler } from '../../src/core/memory/metrics';
 import { PolicyEngine } from '../../src/core/policy';
@@ -146,6 +147,29 @@ describe('五种经典放置策略', () => {
     // C 组默认 compaction=false；这里故意覆盖为 true，验证策略引擎仍按 GLOBAL 基线身份拦截。
     const engine = new PolicyEngine({ groupId: 'C2_WF', switches: { enable_compaction: true } });
     expect(engine.onTick(500).suggestCompact).toBe(false);
+  });
+
+  test('test_context_cluster_switch_prefers_same_site_over_fuller_other_site', () => {
+    // 两张候选页已经由寿命区与 pageLifeClass 硬过滤为相同 FAST 档，唯一变量是聚簇开关。
+    // 同站点页只剩 3 个空槽；异站点页只剩 1 个空槽（更满）。关闭聚簇时应选更满的异站点页。
+    const sameSiteNotFullest: SlabPageInfo = {
+      ...slabPage(10, 1), clusterSiteId: 'site-A',
+    };
+    const otherSiteFuller: SlabPageInfo = {
+      ...slabPage(20, 3), clusterSiteId: 'site-B',
+    };
+    const candidates = [otherSiteFuller, sameSiteNotFullest];
+    const request = { ...req(1, 1024, 1), allocSiteId: 'site-A' };
+
+    const enabled = pickLifetimePage(candidates, request, 'FAST', true);
+    expect(enabled?.page.pfn).toBe(10);
+    expect(enabled?.siteKeyHit).toBe(true);
+
+    const disabled = pickLifetimePage(candidates, request, 'FAST', false);
+    expect(disabled?.page.pfn).toBe(20);
+    expect(disabled?.siteKeyHit).toBe(false);
+    expect(otherSiteFuller.totalSlots - otherSiteFuller.liveSlots)
+      .toBeLessThan(sameSiteNotFullest.totalSlots - sameSiteNotFullest.liveSlots);
   });
 
   test('运行时 ZoneSummary 带精确聚簇证据键，供 router 判定 +25 分', () => {

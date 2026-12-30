@@ -1053,7 +1053,12 @@ describe('B 组：零预留池、标准 MMU、合并腾空、DMA 延迟、G3 配
   });
 
   test('test_pagecache_eviction_no_stale_blockid', () => {
-    // M 侧缓存回收契约：回调注入调用、开关关闭时不调 LRU、回收后旧块 PTE 全清且不复用旧 blockId
+    /*
+     * A3 高压机制证据：先把公共 FreePool 精确压到 0 片，并登记可回收的干净页缓存锚点。
+     * enable_anchor_bind=true 时新申请经缺片救急释放缓存并成功准入；
+     * false 时完全不调用回收回调，同一压力下申请返回 RC_STARVE_FAIL。
+     * 同时核对 M 侧回调边界、旧块 PTE 解绑与 blockId 永不复用。
+     */
     const totalFrames = 32;
     let enabled = true;
     let reclaimCalls = 0;
