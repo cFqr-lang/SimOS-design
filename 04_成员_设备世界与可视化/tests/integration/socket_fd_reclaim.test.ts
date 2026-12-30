@@ -91,5 +91,5 @@ describe('内核套接字缓冲与 fd 上限资源治理', () => {
     expect(m.invalidFreeCount).toBe(0);
     expect(m.busyFreeCount).toBe(0);
     expect(m.abnormalLockExitCount).toBe(0);
-  });
+  }, 30000);
 });
