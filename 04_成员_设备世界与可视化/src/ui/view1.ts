@@ -984,7 +984,9 @@ export class WorkbenchView {
     setText(mustEl('tt-slot'), info.slotLabel);
     setText(mustEl('tt-live'), info.liveLabel);
     setText(mustEl('tt-life'), info.lifeLabel);
-    setText(mustEl('tt-usage'), this.pageUsageLabel(this.getPageCategoryArray()[pfn] ?? PAGE_CAT.BIZ, info.flags));
+    const ziNow = this.currentSnap?.memory.zoneIndex[pfn] ?? 255;
+    const isFreePoolPage = !(info.flags & 8) && (ziNow === 255 || info.ownerRaw === -1);
+    setText(mustEl('tt-usage'), isFreePoolPage ? '公共空闲池 FreePool（当前未分配）' : this.pageUsageLabel(this.getPageCategoryArray()[pfn] ?? PAGE_CAT.BIZ, info.flags));
     setText(mustEl('tt-fill'), info.fillLabel);
 
     // 把鼠标逻辑坐标换算回 stage 容器内的像素坐标。
@@ -1056,7 +1058,7 @@ export class WorkbenchView {
       zoneLabel,
       ownerLabel,
       // Slab 页展示槽尺寸与页类型，非 Slab 展示独占片组说明。
-      slotLabel: page ? `${page.slotSize} B（${page.pageKind}）` : 'Frame-Group 独占片组（4096B/片）',
+      slotLabel: page ? `${page.slotSize} B（${page.pageKind}）` : (ownerRaw === -1 && blocks.length === 0 ? '空闲物理页框（未分配）' : 'Frame-Group 独占片组（4096B/片）'),
       liveLabel: page ? `${page.liveSlots} / ${page.totalSlots} 槽` : `${blocks.length} 个存活块覆盖`,
       lifeLabel: page?.pageLifeClass ?? (flags & 8 ? 'G3_FREE_QUOTA' : 'N/A（非 Slab 页）'),
       fillLabel: `${permilleToPercent(fill)} (${fill}‰)`,

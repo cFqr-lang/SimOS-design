@@ -268,7 +268,7 @@ export const PAGE_CAT = {
 
 // 基础设施页专用低饱和冷灰/蓝灰色阶（与快橙/普通绿/慢蓝业务色彻底错开，并按浅→深区分用途）。
 export const INFRA_PAGE_COLORS = {
-  cache: '#D5E5E8',
+  cache: '#A9CFD8',
   kernelBuf: '#C3CBD8',
   stack: '#8E9BAE',
 } as const;
