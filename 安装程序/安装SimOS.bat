@@ -15,7 +15,7 @@ if errorlevel 1 (
 )
 set "HASH="
 for /f "delims=" %%L in ('certutil -hashfile "%TARGET%" SHA256 ^| findstr /r "^[0-9a-fA-F][0-9a-fA-F]*$"') do set "HASH=%%L"
-if not "%HASH%"=="" if /i not "%HASH%"=="77aa7583a33d85c20350d9d13d5b712392d95a170928c6181d31b5465dd8c937" (
+if not "%HASH%"=="" if /i not "%HASH%"=="a06df9beaf759328b8341a665e290d2993d0a91587845c7bbbc06fbaba5a4fb6" (
   echo [ERROR] Package checksum mismatch. Please re-pull the repository to get intact files.
   pause
   exit /b 1
