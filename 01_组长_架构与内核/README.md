@@ -59,7 +59,7 @@
 
 - **边界 AST 扫描**：通过，覆盖 01–04 四包共 **50 个 `src` 源文件**（合并单树打包时同样非空扫描通过）。
 - **类型检查**：`tsc -p tsconfig.json --noEmit` 零报错（`strict: true` + `noUncheckedIndexedAccess: true`）。
-- **单元/集成测试**：全仓四包合计 **16 个测试文件、136 个用例全部通过**；其中 **01 目录自身为 6 个测试文件、47 个用例全部通过**。设计方案 §12.1 点名的 50 个契约测试用例精确同名覆盖率 **50/50**。
+- **单元/集成测试**：全仓四包合计 **16 个测试文件、138 个用例全部通过**；其中 **01 目录自身为 6 个测试文件、45 个用例全部通过**。设计方案 §12.1 点名的 50 个契约测试用例精确同名覆盖率 **50/50**，且 §12.1 归 02 的 10 个测试已全部唯一集中在 02 的 `a_scheduler.test.ts`。
 - **前端生产构建**：`vite build` 成功输出到根 `dist/`。
 - **跨机一致性自检固定输出**（3 种子各 10000 tick，独立多次运行逐字节一致）：
   ```text
@@ -760,7 +760,7 @@ console.log(row.kConfig, row.run_fingerprint, row.durationTicks);
 
 ## 10. 产物⑧：01 的测试集与文档
 
-### 10.1 01 的 6 个测试文件（`01_组长_架构与内核/tests/integration/`，共 47 个用例）
+### 10.1 01 的 6 个测试文件（`01_组长_架构与内核/tests/integration/`，共 45 个用例）
 
 这些测试文件全部位于 01 目录下，按《技术选型与四人分工.md》“测试在哪组目录就由哪组维护”归 01 编写和维护。它们测的是**契约、边界、确定性、打包和跨模块接线**，不替代 02/03/04 自己目录里的专项测试：
 
@@ -770,7 +770,7 @@ console.log(row.kConfig, row.run_fingerprint, row.durationTicks);
 | `determinism.test.ts` | `mulberry32`/`mixLogicalSeed` 确定性；`runBatch` 新旧重载等价与 `invariantErrors` 为空；不同种子产生不同指纹；连续 `step(1)` vs 一次 `step(n)` vs 不规则分块 vs 5x 步长 vs 双实例交替步进指纹全一致；`runExperimentJob` 多实例可复现 | 同入参重复运行比对 `fingerprint` / `metrics` |
 | `boundary.test.mjs` | 真实 01–04 源码扫描返回 `[]`；脚本从仓库根、01 目录、无关临时目录运行都返回退出码 0（不依赖 `cwd`）；构造各类违规临时样本必须被抓：显式 `any`、`@ts-ignore`（且字符串不误伤）、`Math.random`/`Date.now`、策略越白名单 import（含 `./../` 逃逸与反斜杠）、策略点访问与字符串下标读 7 个未来字段、非 `tools` 引用 `oracle_policy`；合并单树无参 CLI 真实扫描非空且空目录拒绝假通过 | 在系统临时目录动态生成违规 `.ts` 样本跑 `checkBoundaries` 与 CLI 子进程断言 |
 | `packaging.test.mjs` | 四包合并成临时单树后镜像文件齐全、跨包 import/HTML/Vite/TS 配置归一正确，且在合并单树上跑边界扫描非零文件并通过；验证合并产物结构与方案 §9.2 对齐 | 调用 `mergeMirrorTree` 合并到临时目录后跑门禁 |
-| `integration.test.ts` | 跨模块集成：调度、阻塞恢复（结果投递与 `POP_Q` 现场消费恢复）、互斥锁/信号量/队列与 IPC 在全场景下的契约行为（方案 §12.1 核心测试） | `new Kernel` 真实推进数千至数万 tick 后断言状态与指标 |
+| `integration.test.ts` | 跨模块集成：锁与信号量直接移交、队列句柄移交恢复、页缓存跨层链路与全场景矩阵（§12.1 归 02 的 `test_blocking_syscall_resume_once` 与 `test_pcb_state_derivation_and_orphan_lock` 经 02 提议已由 01 移入 02 的 `a_scheduler.test.ts`，前者函数体内已合并覆盖 IO_READ/LOCK/SEM_WAIT/POP_Q/防抢空 ①–④ 全项） | `new Kernel` 真实推进数千至数万 tick 后断言状态与指标 |
 | `experiment_and_wiring.test.ts` | 实验矩阵展开与 worker 并行/串行结果一致；`runExperimentCli` 小规模真实运行写出文件（输出到系统临时目录，不污染 04 正式结果目录）；`computeSelfcheckLines` 两次调用与独立 `tsx` CLI 跨进程输出 3 行一致；方案 §12.1 D 组契约接线与机制真实性测试（`bridgeCallKey` 三元组、syscall 后清零、`siteCallCounts` 一致、Monitor 单总线防双喂、S2 G1 页寿命混放、S4/S6 固定到达率首次尝试严格等于计划 `emitTick`、S6 A1 不翻转等） | 真实 `Kernel` 20000 tick 全量跑到终点断言、跨进程 `tsx` 自检比对 |
 
 > 测试文件名 `determinism.test.ts` 等不含 A/B/C/D；但**测试用例名称里**保留的 `test_pool_invariants_zero_reservation` 等 snake_case 名称是为了精确对齐方案 §12.1 点名清单的自动化统计（50/50 同名覆盖），属正常命名约定。
@@ -778,7 +778,7 @@ console.log(row.kConfig, row.run_fingerprint, row.durationTicks);
 **运行方式**：
 
 ```powershell
-# 只跑 01 自己的测试（6 文件 47 用例）
+# 只跑 01 自己的测试（6 文件 45 用例）
 npx vitest run --root . 01_组长_架构与内核/tests
 
 # 跑全仓四个工作包全部测试（当前 16 文件 136 用例）

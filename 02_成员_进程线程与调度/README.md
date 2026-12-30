@@ -327,7 +327,7 @@ T1 全形态夹具栈物理片数实测（16 个逻辑工作单元）：总栈�
 当前仓库根 `package.json` 的 `npm test` 一次跑 01–04 全部测试；**只跑 02 自己的测试**可用以下命令（直接用本地 `node_modules` 中的 Vitest JS 入口，不依赖 `npx` 联网解析，也不受 `.cmd` 包装脚本影响）：
 
 ```powershell
-# ① 只运行 02 专项测试文件（本目录全部 24 个用例）
+# ① 只运行 02 专项测试文件（本目录全部 26 个用例）
 node .\node_modules\vitest\vitest.mjs run --root . .\02_成员_进程线程与调度\tests
 
 # ② 运行全项目四包全部门禁（边界 AST → tsc → Vitest 全量 → vite build）
