@@ -1938,10 +1938,15 @@ export class WorkbenchView {
     const snap = this.currentSnap ?? this.kernel.snapshot();
     const pidSelect = mustEl<HTMLSelectElement>('add-thread-pid');
     const aliveProcs = snap.processes.filter((p) => p.state !== 'TERMINATED');
-    const procOptions = aliveProcs
-      .map((p) => `<option value="${p.pid}">PID ${p.pid} · ${p.programName}${p.isKernelProcess ? '（内核）' : ''}</option>`)
-      .join('');
-    pidSelect.innerHTML = `${procOptions}<option value="new_process">+ 新建独立用户进程并添加</option>`;
+    const options = aliveProcs.map((p) => {
+      const opt = el('option', '', `PID ${p.pid} · ${p.programName}${p.isKernelProcess ? '（内核）' : ''}`);
+      opt.value = String(p.pid);
+      return opt;
+    });
+    const newOpt = el('option', '', '+ 新建独立用户进程并添加');
+    newOpt.value = 'new_process';
+    options.push(newOpt);
+    pidSelect.replaceChildren(...options);
 
     if (presetTarget === 'new_process') {
       pidSelect.value = 'new_process';

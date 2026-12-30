@@ -1071,6 +1071,10 @@ export class LabView {
             k.createUlt(pid, list[i % list.length] ?? host, fn);
           }
         }
+        // KLT/LWP 在工作线程/载体建好后终止纯占位空转宿主主 KSE，避免 activeKseCount 分母被纯睡眠线程稀释（与 02 采样口径一致）；ULT 依赖宿主载体故保留。
+        if (spec.model !== 'ULT' && host > 0) {
+          k.terminateKse(host);
+        }
       });
       // 步进前再让出一次主线程，随后推进 2000 tick 让画像统计稳定并保存采样内核引用
       await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
