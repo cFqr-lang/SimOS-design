@@ -33,6 +33,14 @@ export class ThreadTable {
   // KSE 与 UCB 分表管理：KSE 是第一级内核调度的直接对象，UCB 必须依附 boundKseId 指定的载体 KSE 间接获得运行机会。
   private readonly kses = new Map<number, KSE>();
   private readonly ucbs = new Map<number, UCB>();
+  // 按 pid 分桶的创建序索引：kseId/utid 单调递增不复用且桶内只增不删，插入序即 kseId/utid 升序。
+  // 避免 byPid/ucbsByPid 在高频调用时对全表（含大量已终止实体）做 values 展开、filter 与 O(N log N) 排序。
+  private readonly ksesByPidIndex = new Map<number, KSE[]>();
+  private readonly ucbsByPidIndex = new Map<number, UCB[]>();
+  // 紧凑活跃 ID 集合（Set 保持插入序，kseId/utid 单调递增故迭代序即 id 升序；删除不扰乱剩余相对顺序）。
+  // 避免 liveKses() 每 tick 跨堆指针追逐数千个已终止 KSE 对象造成大量 CPU cache miss。
+  private readonly liveKseIds = new Set<number>();
+  private readonly liveUtids = new Set<number>();
   // kseId 与 utid 均从 1 单调递增不复用，使 0 能安全充当“未分配栈块”的哨兵值。
   private nextKseId = 1;
   private nextUtid = 1;
@@ -76,6 +84,13 @@ export class ThreadTable {
     };
     // 同步写入全局 KSE 表与所属 PCB.kseIds，保持“全局按 id 查”与“按进程查子流”双向索引一致。
     this.kses.set(kseId, kse);
+    this.liveKseIds.add(kseId);
+    let bucket = this.ksesByPidIndex.get(pcb.pid);
+    if (!bucket) {
+      bucket = [];
+      this.ksesByPidIndex.set(pcb.pid, bucket);
+    }
+    bucket.push(kse);
     pcb.kseIds.push(kseId);
     return kse;
   }
@@ -102,6 +117,13 @@ export class ThreadTable {
       carrierBlockedCascade: false,
     };
     this.ucbs.set(utid, ucb);
+    this.liveUtids.add(utid);
+    let ubucket = this.ucbsByPidIndex.get(pid);
+    if (!ubucket) {
+      ubucket = [];
+      this.ucbsByPidIndex.set(pid, ubucket);
+    }
+    ubucket.push(ucb);
     return ucb;
   }
 
@@ -113,13 +135,13 @@ export class ThreadTable {
     return this.ucbs.get(utid);
   }
 
-  // 按 pid 过滤并按 kseId 升序返回新数组，保证状态聚合与退出的处理次序不受 Map 插入先后影响。
+  // 按 pid 过滤并按 kseId 升序返回新数组（桶内插入序即 kseId 升序，内容与原全表 filter+sort 严格一致）。
   byPid(pid: number): KSE[] {
-    return [...this.kses.values()].filter((kse) => kse.pid === pid).sort((a, b) => a.kseId - b.kseId);
+    return (this.ksesByPidIndex.get(pid) ?? []).slice();
   }
 
   ucbsByPid(pid: number): UCB[] {
-    return [...this.ucbs.values()].filter((ucb) => ucb.pid === pid).sort((a, b) => a.utid - b.utid);
+    return (this.ucbsByPidIndex.get(pid) ?? []).slice();
   }
 
   // 默认排除 TERMINATED 的 UCB，防止已退出流参与载体轮转或连带阻塞统计；显式传 true 才用于全量审计。
@@ -129,12 +151,69 @@ export class ThreadTable {
       .sort((a, b) => a.utid - b.utid);
   }
 
+  // kseId/utid 从 1 单调递增且从不复用、Map 只增不删，Map 迭代序严格等于 kseId/utid 升序，省去冗余 sort。
   allKses(): KSE[] {
-    return [...this.kses.values()].sort((a, b) => a.kseId - b.kseId);
+    return [...this.kses.values()];
   }
 
   allUcbs(): UCB[] {
-    return [...this.ucbs.values()].sort((a, b) => a.utid - b.utid);
+    return [...this.ucbs.values()];
+  }
+
+  // O(1) 返回 KSE 总数（含已终止历史实体，等价于 allKses().length，供需要总数偏移的派生 ID 场景使用）。
+  countAllKses(): number {
+    return this.kses.size;
+  }
+
+  // 活跃 KSE 列表（保持 kseId 升序，与 allKses().filter(s !== 'TERMINATED') 完全等价）。
+  // 遍历紧凑 liveKseIds（创建入集、terminateKse 出集）并实时二次校验当前 state：
+  // 即便外部绕过 terminateKse 直接把 state 改为 TERMINATED 也会被过滤，而不会扫入数千个死对象造成 cache miss。
+  liveKses(): KSE[] {
+    const out: KSE[] = [];
+    for (const kseId of this.liveKseIds) {
+      const kse = this.kses.get(kseId);
+      if (kse && kse.state !== 'TERMINATED') out.push(kse);
+    }
+    return out;
+  }
+
+  // 活跃 UCB 列表（保持 utid 升序，语义同上）。
+  liveUcbs(): UCB[] {
+    const out: UCB[] = [];
+    for (const utid of this.liveUtids) {
+      const ucb = this.ucbs.get(utid);
+      if (ucb && ucb.state !== 'TERMINATED') out.push(ucb);
+    }
+    return out;
+  }
+
+  // 按 pid 分桶的活跃 KSE/UCB 子集（桶内插入序即 id 升序，仅遍历本进程分桶数组而非全表）。
+  liveKsesByPid(pid: number): KSE[] {
+    const bucket = this.ksesByPidIndex.get(pid);
+    if (!bucket || bucket.length === 0) return [];
+    return bucket.filter((kse) => kse.state !== 'TERMINATED');
+  }
+
+  liveUcbsByPid(pid: number): UCB[] {
+    const bucket = this.ucbsByPidIndex.get(pid);
+    if (!bucket || bucket.length === 0) return [];
+    return bucket.filter((ucb) => ucb.state !== 'TERMINATED');
+  }
+
+  // O(1) 判断该进程是否存在任何 KSE/UCB 历史子流（含 TERMINATED，等价于 byPid(pid).length + ucbsByPid(pid).length > 0）。
+  hasAnyKseOrUcbChild(pid: number): boolean {
+    return (this.ksesByPidIndex.get(pid)?.length ?? 0) + (this.ucbsByPidIndex.get(pid)?.length ?? 0) > 0;
+  }
+
+  // 判断是否存在非世界直驱 KSE 或任意 UCB（含 TERMINATED），用于精确区分 deriveState 所需的“空子流列表”与“全终止列表”。
+  hasNonWorldKseOrUcbChild(pid: number): boolean {
+    if ((this.ucbsByPidIndex.get(pid)?.length ?? 0) > 0) return true;
+    const kses = this.ksesByPidIndex.get(pid);
+    if (!kses) return false;
+    for (const kse of kses) {
+      if (!kse.worldDriven) return true; // 非世界 KSE 排在桶前部，平均 O(1) 提前命中
+    }
+    return false;
   }
 
   // 仅统计未终止 UCB 数量，为活跃二级线程指标提供准确口径。
@@ -149,6 +228,7 @@ export class ThreadTable {
     const kse = this.kses.get(kseId);
     if (!kse) return;
     kse.state = 'TERMINATED';
+    this.liveKseIds.delete(kseId);
     kse.cpuId = -1;
     kse.blockReason = null;
     kse.blockUntilTick = -1;
@@ -161,6 +241,7 @@ export class ThreadTable {
     const ucb = this.ucbs.get(utid);
     if (!ucb) return;
     ucb.state = 'TERMINATED';
+    this.liveUtids.delete(utid);
     ucb.blockReason = null;
     ucb.blockUntilTick = -1;
     ucb.carrierBlockedCascade = false;
