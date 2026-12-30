@@ -1093,13 +1093,42 @@ table.data-table {
 /* ---------- 视图三 ---------- */
 .v3-toolbar {
   flex: 0 0 auto;
-  padding: 6px 10px;
+  padding: 5px 8px;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 7px 8px;
+  flex-wrap: nowrap;
+  gap: 5px 6px;
+  overflow-x: auto;
 }
-#view3-compare-preset { width: 176px; min-width: 0; font-weight: 600; color: #0369A1; }
+.v3-toolbar .cfg-summary-pill {
+  font-size: 11px;
+  padding: 2px 7px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+#v3-active-pair-label {
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+#v3-export-status:empty { display: none; }
+.v3-toolbar button {
+  padding: 4px 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+#view3-compare-preset {
+  width: 172px;
+  min-width: 120px;
+  flex-shrink: 1;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #0369A1;
+}
 #view3-left-policy, #view3-right-policy { width: 164px; min-width: 0; }
 #view3-scenario { width: 184px; min-width: 0; }
 #view3-seed { width: 70px; }
@@ -1447,9 +1476,11 @@ table.data-table {
   min-height: 260px;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 .v3-main-panel .v3-charts-grid {
   flex: 1;
+  min-height: 0;
   padding: 7px;
 }
 .v3-main-panel .chart-canvas-wrap {
@@ -1458,11 +1489,16 @@ table.data-table {
 }
 .v3-main-panel .v3-table-card {
   flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   padding: 4px 6px;
 }
 .v3-main-panel .v3-table-card .table-wrap {
+  flex: 1;
+  min-height: 0;
   max-height: none;
-  height: 100%;
   overflow: auto;
 }
 .v3-matrix-card {
