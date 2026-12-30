@@ -31,6 +31,9 @@ coverage/
 *.pkg
 *.app/
 
+# 本地安装/解包测试输出目录（防止误将运行库 .pak/icudtl.dat 等资源提交进仓库）
+/SimOS/
+
 # 测试、日志和临时文件
 logs/
 *.log

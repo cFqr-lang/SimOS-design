@@ -91,6 +91,16 @@ export function classifyLifeClass(
   effTotal: number, pFastPermille: number, pNormalPermille: number, pSlowPermille: number,
   behaviorTag: BehaviorTag,
 ): LifeClass {
+  /*
+   * behaviorTag 的作用边界（A2 消融口径）：
+   * 1. 行为先验主要服务冷启动与 Dirichlet 先验收缩，在 inferLifecycle() 中通过
+   *    ALPHA=8 的虚拟样本把早期后验概率温和拉向对应行为方向；
+   * 2. effTotal<6 时没有足够在线证据，才使用 behaviorTag 做 FAST/SLOW/UNKNOWN
+   *    的冷启动试探；
+   * 3. effTotal>=6 后分类只依据概率阈值与相对大小，不再直接读取 behaviorTag。
+   *    此时观察样本会逐步稀释 ALPHA 先验，因此 A2 在长窗口稳态下与 G4 接近是
+   *    设计结果，不代表 enable_behavior_trace 没有接线。
+   */
   if (effTotal >= 6) {
     // 有效样本达到 6 个后启用后验概率阈值分类，且要求该档既是最大概率又越过最低置信门槛（600‰ 附近）：
     // FAST 要求 >=560、SLOW 要求 >=520、NORMAL 要求 >=450，避免分布接近均匀时强行贴标签。
