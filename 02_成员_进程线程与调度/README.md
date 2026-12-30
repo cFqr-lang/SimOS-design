@@ -35,7 +35,7 @@
 │       └── sync_ipc.ts           # SyncIpc + SemaphoreRecord：互斥锁、信号量、队列等待队列、退出与孤儿锁清理
 ├── tests/
 │   └── integration/
-│       └── a_scheduler.test.ts   # 02 专项测试文件（24 个单元/集成/边界回归用例）
+│       └── a_scheduler.test.ts   # 02 专项测试文件（26 个单元/集成/边界回归用例）
 └── README.md                     # 本模块功能说明文档（本文件）
 ```
 
@@ -291,7 +291,7 @@ T1 全形态夹具栈物理片数实测（16 个逻辑工作单元）：总栈�
 
 ### 5.1 测试文件与数量实测
 
-本目录测试文件为 `tests/integration/a_scheduler.test.ts`，共 **24 个单元/集成/回归测试用例**。已在仓库根目录用原地跨包方式实测：**24 / 24 全部通过**（约 1.6s）；全仓库 `npm run verify` 四步门禁（边界 AST → 全量 `tsc` → Vitest 全量测试 → Vite 生产构建）实测全绿。
+本目录测试文件为 `tests/integration/a_scheduler.test.ts`，共 **26 个单元/集成/回归测试用例**。已在仓库根目录用原地跨包方式实测：**26 / 26 全部通过**（约 0.8s）；全仓库 `npm run verify` 四步门禁（边界 AST → 全量 `tsc` → Vitest 全量测试 → Vite 生产构建）实测全绿（16 个测试文件 138/138 通过）。
 
 | 分类 | 测试用例（精确名称） | 覆盖要点 |
 | --- | --- | --- |
@@ -319,8 +319,10 @@ T1 全形态夹具栈物理片数实测（16 个逻辑工作单元）：总栈�
 |  | `setCpuCount 缩容回收被裁核上的孤儿 RUNNING，Kernel.configure 轻量缩容后所有线程仍在有效核上轮转` | 覆盖独立 `Scheduler.setCpuCount` 与真实 `Kernel.configure({cpuCount})` 轻量路径，验证无越界 `cpuId`、全部线程持续轮转且 `verify()` 无违规 |
 |  | `deriveState 空子状态不误判 TERMINATED 且不写 exitTick（覆盖 S6 纯世界通道业务进程回归）` | 覆盖五态派生优先级矩阵、空数组保护、`exitTick` 幂等，以及真实 `S6` 场景 `pid=701` 纯 `worldDriven` 进程不误标退出 |
 | **方案 §12.1 必测项** | `test_workload_kinds_behavior_and_split_io` | 7 类负载在独立 8 核 G4 内核跑 3000 tick：`IO_HEAVY` `diskIoBlockedPermille >= 600`、`NET_SESSION` 网络阻塞高且磁盘为 0 不误判磁盘短寿，其余五类校验各自行为特征与 `verify()` 不变量 |
+|  | `test_blocking_syscall_resume_once` | 自包含覆盖阻塞恢复 ①–④ 全项：IO_READ 唤醒后未调度期间 `pendingResult` 已写而 `pc`/`saveAs` 不变、`LOCK` 移交后不重抢、`SEM_WAIT` 移交后不重减计数、空队列 `POP_Q` 及防抢空 `QUEUE_WAIT` 重挂恢复一次完成 |
+|  | `test_pcb_state_derivation_and_orphan_lock` | PCB 五态派生优先级与终态保持、孤儿锁 `abnormalLockExitCount`/`ORPHANED` 与非法 `UNLOCK` 计数、跨进程同名锁隔离、`terminateProcess` 进程退出同步与私有资源清理 |
 
-> 方案 §12.1 归属提示：最新方案 §12.1 标题虽写“02 负责（`tests/integration/a_scheduler.test.ts`）”，但 10 个点名用例中有两个同名用例目前位于 01 维护的 `01_组长_架构与内核/tests/integration/integration.test.ts`（`test_blocking_syscall_resume_once` 与 `test_pcb_state_derivation_and_orphan_lock`，覆盖语义已在其本用例及邻近用例中实现且全量测试通过）。按跨目录纪律，02 不越目录删改 01 测试文件；若团队需要严格按文件名归位，由 01 合并审查时统一调整。
+> 方案 §12.1 归口说明：方案 §12.1 指定归 02 负责的 **10 个必测用例现已全部唯一归位**在本目录 `a_scheduler.test.ts` 中（其中 `test_blocking_syscall_resume_once`、`test_pcb_state_derivation_and_orphan_lock` 由 01 在提交 `ff501c8` 从 `01/tests/integration/integration.test.ts` 迁入，且 `test_blocking_syscall_resume_once` 已合并补齐为自包含全项断言版；01 原位置旧用例已删除，全仓无同名重复）。
 
 ### 5.2 原地运行命令（从仓库根 `D:\课设\OS-course-design` 执行）
 
