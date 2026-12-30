@@ -6,7 +6,7 @@ import type { ScenarioId } from '../world/scenario_types';
 import { buildScenarioPlan, getScenarioName } from '../world/scenarios';
 import {
   COMPARE_SCENARIO_IDS, SCENARIO_COMPARE_RULES, STANDARD_COMPARE_PRESETS,
-  getStandardComparePreset, resolveCompareSelection,
+  getStandardComparePreset, isComparableScenarioId, matchStandardPresetId, resolveCompareSelection,
   type ComparePresetSelectValue, type CompareScenarioId, type StandardComparePresetId,
 } from './compare_presets';
 import * as echarts from 'echarts/core';
@@ -214,7 +214,11 @@ function comparePresetOptionsHtml(detailed = false): string {
       : `${p.shortLabel}（${shortScenarioRest}）`;
     return `<option value="${p.id}" title="${fullScenario}：${p.rationale}">${text}</option>`;
   }).join('');
-  return `${items}<option value="custom">${detailed ? '自主微调（按当前场景可比性校验）' : '自主微调…'}</option>`;
+  // 工具栏的 custom 仅作“当前生效自定义组合”的状态指示（disabled 防手动误点后弹回固有方案）；自主微调统一从“⚙ 自主微调”按钮进入。
+  const customOption = detailed
+    ? '<option value="custom">自主微调（手动调整下方场景与策略参数）</option>'
+    : '<option value="custom" disabled title="当前为自定义组合；请点击右侧“⚙ 自主微调”按钮修改">自定义组合（当前生效）</option>';
+  return `${items}${customOption}`;
 }
 
 // 生成场景下拉框显示文字：剥掉名称开头重复的编号与前导冒号空格后，拼成“编号 名称”格式
@@ -229,6 +233,7 @@ function scenarioLabel(id: ScenarioId): string {
 export const VIEW3_HTML = `
   <div class="v3-toolbar panel">
     <span id="v3-cfg-summary" class="cfg-summary-pill mono">G1_FF vs G4_OURS · S2 · seed=42</span>
+    <span id="v3-active-pair-label" class="muted" style="font-size:12px;font-weight:600">当前生效：左 G1 FF vs 右 G4 本方案</span>
     <select id="view3-compare-preset" data-testid="view3-compare-preset" aria-label="一键选择固有对比方案">${comparePresetOptionsHtml(false)}</select>
     <button id="btn-open-v3-settings" type="button" class="primary">⚙ 自主微调</button>
     <button id="btn-swap" data-testid="btn-swap">⇄ 互换</button>
@@ -460,7 +465,8 @@ export class CompareView {
     setText(ruleNote, noteOverride?.text ?? SCENARIO_COMPARE_RULES[scenarioId].ruleNotice);
   }
 
-  // 弹窗草稿预演：只用 resolveCompareSelection 计算可比性并刷新弹窗内选项与 #v3-rule-note，不重载后台双内核
+  // 弹窗草稿预演：只用 resolveCompareSelection 计算可比性并刷新 #v3-rule-note 与弹窗预设指示，
+  // 绝不篡改用户正在编辑的场景/左策略/右策略草稿值，不改 sidesSwapped 实例状态，也不重载后台双内核。
   private previewModalDraft(): void {
     this.modalDraftDirty = true;
     const rawLeft = (mustEl<HTMLSelectElement>('view3-left-policy').value || (this.sidesSwapped ? 'G4_OURS' : 'G1_FF')) as PolicyGroupId;
@@ -469,35 +475,50 @@ export class CompareView {
     const oursCandidate = this.sidesSwapped ? rawLeft : rawRight;
     const rawScenario = mustEl<HTMLSelectElement>('view3-scenario').value || 'S2';
     const durRaw = Number.parseInt(mustEl<HTMLInputElement>('view3-duration').value, 10);
+    const durationTicks = Number.isFinite(durRaw) ? durRaw : DURATION_TICKS;
 
     const resolved = resolveCompareSelection({
       scenarioId: rawScenario,
       baselinePolicy: baselineCandidate,
       oursPolicy: oursCandidate,
-      durationTicks: Number.isFinite(durRaw) ? durRaw : DURATION_TICKS,
+      durationTicks,
       fallbackPresetId: this.activePresetId,
     });
 
-    if (resolved.usedFallback) {
-      this.sidesSwapped = false;
+    // 切场景时仅按新场景刷新策略下拉的“可比/无对比意义”分组标注，原草稿选中值原样保留
+    if (isComparableScenarioId(rawScenario)) {
+      const lSel = mustEl<HTMLSelectElement>('view3-left-policy');
+      const rSel = mustEl<HTMLSelectElement>('view3-right-policy');
+      lSel.innerHTML = policyOptionsHtml(this.sidesSwapped ? 'ours' : 'baseline', rawScenario);
+      rSel.innerHTML = policyOptionsHtml(this.sidesSwapped ? 'baseline' : 'ours', rawScenario);
+      lSel.value = rawLeft;
+      rSel.value = rawRight;
     }
-    const preset = getStandardComparePreset(resolved.presetValue as StandardComparePresetId);
-    const noteOverride = resolved.usedFallback
-      ? {
-          state: 'warning' as const,
-          text: `预览拦截：${resolved.fallbackReason ?? ''}；点击“加载并复位”或“完成”将自动按「${preset.shortLabel}」（${resolved.baselinePolicy} vs ${resolved.oursPolicy}）运行。`,
-        }
-      : {
-          state: 'info' as const,
-          text: `预览：可比，点击“加载并复位”或“完成”将按 ${resolved.scenarioId} · ${resolved.baselinePolicy} vs ${resolved.oursPolicy}（${resolved.durationTicks}t）运行。`,
-        };
-    this.syncDropdownsForScenario(
-      resolved.scenarioId,
-      resolved.baselinePolicy,
-      resolved.oursPolicy,
-      resolved.presetValue,
-      noteOverride,
-      true,
+
+    // 弹窗预设下拉仅作“草稿是否恰好等于某固有方案”的指示（不改动场景与策略草稿值本身）
+    const draftMatchedPreset = isComparableScenarioId(rawScenario)
+      ? matchStandardPresetId(rawScenario, baselineCandidate, oursCandidate)
+      : null;
+    mustEl<HTMLSelectElement>('view3-modal-preset').value = draftMatchedPreset ?? 'custom';
+
+    const ruleNote = mustEl('v3-rule-note');
+    if (resolved.usedFallback) {
+      const preset = getStandardComparePreset(resolved.presetValue as StandardComparePresetId);
+      ruleNote.dataset.state = 'warning';
+      setText(
+        ruleNote,
+        `当前草稿不可比：${resolved.fallbackReason ?? ''}。已保留您选择的下拉值不变，可继续自行调整；若点击“加载并复位”或“完成”，将回退按「${preset.shortLabel}」（${resolved.baselinePolicy} vs ${resolved.oursPolicy}）运行；点击“×”或按 Esc 放弃修改。`,
+      );
+      return;
+    }
+
+    const presetKind = resolved.presetValue === 'custom'
+      ? '自主微调组合'
+      : `对应「${getStandardComparePreset(resolved.presetValue as StandardComparePresetId).shortLabel}」`;
+    ruleNote.dataset.state = 'info';
+    setText(
+      ruleNote,
+      `预览（尚未生效）：当前草稿可比，属${presetKind}。点击“加载并复位”或“完成”后将按 场景 ${resolved.scenarioId} · 左 ${rawLeft} vs 右 ${rawRight}（${resolved.durationTicks}t）运行；点击“×”可取消修改。`,
     );
   }
 
@@ -962,6 +983,11 @@ export class CompareView {
     // 更新左右卡片主标题与副文本：G3 固定配额模式补充各区私有空闲总片数，避免误把 FreePool=0 读作全程耗尽
     setText(mustEl('v3-left-title'), `左侧：${lp.shortLabel} · ${lp.label}`);
     setText(mustEl('v3-right-title'), `右侧：${rp.shortLabel} · ${rp.label}`);
+    const pairMode = this.committedSettings?.presetValue === 'custom' ? '（自主微调组合）' : '';
+    setText(
+      mustEl('v3-active-pair-label'),
+      `当前生效：左 ${lp.shortLabel} vs 右 ${rp.shortLabel}${pairMode}`,
+    );
     setText(
       mustEl('v3-left-sub'),
       leftSnap.memory.layoutMode === 'G3_QUOTA'
