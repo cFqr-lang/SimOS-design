@@ -66,6 +66,8 @@ export interface DevicesTickResult {
 
 // 虚拟盘固定提供 48 个虚拟 inode（方案 §3.6），所有文件键经哈希映射到 1..48 号 inode。
 const INODE_COUNT = 48;
+// 单进程最大同时打开句柄数（对齐 Linux 默认 RLIMIT_NOFILE=1024 软上限）：防止句柄泄漏或循环 accept 无限占用内核 socket 缓冲。
+export const MAX_FD_PER_PROCESS = 1024;
 
 function hashText(text: string): number {
   // FNV-1a 32 位字符串哈希：偏移基数 2166136261 与质数乘子 16777619 为标准魔数，保证 fileKey 到 inodeId 的映射确定、无随机性且跨运行一致。
@@ -134,6 +136,8 @@ export class VirtualDevices {
 
   /** sys_open：建立本进程 FdEntry 并递增 inode 打开计数，发送 FD_CHANGE。 */
   open(pcb: PCB, fileKey: string, nonBlocking: boolean, tick: number): number {
+    // 单进程 fd 软上限（对齐真实 OS RLIMIT_NOFILE）：句柄泄漏到顶返回失败码，拒绝继续无界占用内核资源。
+    if (!this.canAllocateFd(pcb)) return -11;
     // sys_open：定位 inode 并分配本进程新 fd，创建 FILE 类型 FdEntry（refCount=1），同步递增该 inode 与全局打开计数并发出一次 FD_CHANGE。
     const inodeId = this.inodeForFileKey(fileKey);
     const inode = this.inodes.get(inodeId) ?? this.inodes.get(1)!;
@@ -241,39 +245,51 @@ export class VirtualDevices {
   }
 
   /**
-   * M 通过回调调用的页缓存 LRU 回收：只挑干净（dirty=false）、未钉住、非填充中的缓存块，按 LRU 顺序，
-   * 逐项先删 pageCache 键再释放，返回实际腾出的物理片数。
+   * M 通过回调调用的内核自有缓冲缺片按需 LRU 回收：统一回收干净的文件页缓存块（INODE_CACHE）与
+   * 干净的套接字缓冲块（SOCKET_BUF），只挑未钉住、非填充中的缓存块，按同一 LRU 顺序逐个先删索引再释放内核块。
+   * 注意：套接字缓冲为内核自有占位缓冲块（不与用户地址空间共享，逻辑 UAF 为 0）；回收仅删除 socketBuf 索引并释放物理缓冲块，
+   * 保留连接 fd 与 sockets 元数据——后续 close(fd) 时 releaseSocketConnection 查不到 socketBuf 索引会幂等跳过释放，绝不二次释放。
    */
   reclaimCleanPageCache(targetFrames: number): number {
     const tick = this.currentTick;
     // 双重闸门：目标回收片数不为正或策略门控未放行（锚点绑定未开启）时直接返回 0，不动任何缓存页。
-    if (targetFrames <= 0 || !this.lruReclaimGate()) return 0;
-    const candidates: Array<{ key: string; entry: PageCacheEntry; frames: number }> = [];
+    if (targetFrames <= 0 || !this.lruReclaimGate() || !this.memory) return 0;
+    const candidates: Array<{ store: 'page' | 'sock'; key: string; lastAccessTick: number; blockId: number; frames: number }> = [];
     for (const [key, entry] of this.pageCache.entries()) {
       // 候选安全过滤：脏页（未写回）、仍在填充中（ready===false）或逻辑钉住（pinCount>0）的缓存页一律不可淘汰。
       if (entry.dirty || entry.ready === false || (entry.pinCount ?? 0) > 0) continue;
-      if (!this.memory) continue;
       const block = this.memory.getBlock(entry.blockId);
-      // 陈旧索引清理：底层块已不存在或已释放时顺手从 pageCache 删除索引，但不计入腾出片数、也不重复调释放函数。
+      // 陈旧索引清理：底层块已不存在或已释放时顺手从索引删除，但不计入腾出片数、也不重复调释放函数。
       if (!block || block.freed) {
-        // 陈旧索引直接清除，不计入释放片数也不重复调用释放
         this.pageCache.delete(key);
         continue;
       }
       // 物理 DMA 钉住检查：dmaPinCount>0 说明磁盘控制器正在读写该物理帧，即使逻辑未钉也绝不淘汰。
       if (block.dmaPinCount > 0) continue;
-      candidates.push({ key, entry, frames: Math.max(1, block.pfns.length) });
+      candidates.push({ store: 'page', key, lastAccessTick: entry.lastAccessTick, blockId: entry.blockId, frames: Math.max(1, block.pfns.length) });
     }
-    // LRU 排序：按 lastAccessTick 升序（最久未用优先），平局按 blockId 升序保证淘汰顺序完全确定。
+    // 套接字缓冲候选：同样只收干净且未被 DMA 钉住的块（方案 §5.4 与红线 5②允许内核缺片回收 Socket 缓冲）。
+    for (const [key, entry] of this.socketBuf.entries()) {
+      if (entry.dirty) continue;
+      const block = this.memory.getBlock(entry.blockId);
+      if (!block || block.freed) {
+        this.socketBuf.delete(key);
+        continue;
+      }
+      if (block.dmaPinCount > 0) continue;
+      candidates.push({ store: 'sock', key, lastAccessTick: entry.lastAccessTick, blockId: entry.blockId, frames: Math.max(1, block.pfns.length) });
+    }
+    // LRU 排序：按 lastAccessTick 升序（最久未用优先），平局按 blockId 升序保证淘汰顺序完全确定（跨机一致）。
     candidates.sort((left, right) =>
-      left.entry.lastAccessTick - right.entry.lastAccessTick || left.entry.blockId - right.entry.blockId);
+      left.lastAccessTick - right.lastAccessTick || left.blockId - right.blockId);
 
     let freedFrames = 0;
-    // 按 LRU 顺序逐个回收直至累计腾出片数达标：严格先 pageCache.delete(key) 再 memory.kernelFreeInternal（先摘引用再放帧，防释放回调重入查到死索引）。
+    // 按 LRU 顺序逐个回收直至累计腾出片数达标：严格先删除缓存索引再 memory.kernelFreeInternal（先摘引用再放帧，防释放回调重入查到死索引）。
     for (const candidate of candidates) {
       if (freedFrames >= targetFrames) break;
-      this.pageCache.delete(candidate.key);
-      if (this.memory) this.memory.kernelFreeInternal(candidate.entry.blockId, tick, 'CACHE_LRU');
+      if (candidate.store === 'page') this.pageCache.delete(candidate.key);
+      else this.socketBuf.delete(candidate.key);
+      this.memory.kernelFreeInternal(candidate.blockId, tick, 'CACHE_LRU');
       freedFrames += candidate.frames;
     }
     return freedFrames;
@@ -338,8 +354,9 @@ export class VirtualDevices {
     netWait?: { kind: 'ACCEPT' | 'RECV'; delayTicks: number; bytes: number; listenTarget: number };
   } {
     if (call.action === 'LISTEN') {
-      // SOCK LISTEN 立即完成：创建监听 socket 与 fd 并返回，无需网络等待。
+      // SOCK LISTEN 立即完成：创建监听 socket 与 fd 并返回，无需网络等待（fd 超限时返回负码且不附带 fd 字段）。
       const fd = this.socketListen(pcb, call.nonBlock ?? false, tick);
+      if (fd < 0) return { immediate: true, result: fd };
       return { immediate: true, result: fd, fd };
     }
     if (call.action === 'CLOSE') {
@@ -482,8 +499,9 @@ export class VirtualDevices {
   private createAcceptedConnection(
     pcb: PCB, _listenTarget: number, nonBlock: boolean, tick: number, kseId = 0,
   ): number {
-    // 创建已接受连接前必须能分配内核 socketBuf 缓冲：未绑定内存管理器时返回 -11，不允许建立无缓冲的连接。
-    if (!this.memory) return -11;
+    // 创建已接受连接前必须能分配内核 socketBuf 缓冲且本进程 fd 未达上限：
+    // 必须在 sysAlloc 分配缓冲之前检查 fd 上限，杜绝“缓冲已分配但无 fd 可挂”的孤儿内核缓冲泄漏。
+    if (!this.memory || !this.canAllocateFd(pcb)) return -11;
     const connId = this.nextConnId++;
     // 通过 sysAlloc 分配 4096 字节、内核持有、带 SOCKET_BUF 锚点（targetId=connId）的 KERNEL_BUFFER 块，使连接缓冲纳入锚点生命周期管理。
     const outcome = this.memory.sysAlloc({
@@ -510,6 +528,7 @@ export class VirtualDevices {
   }
 
   private socketListen(pcb: PCB, nonBlock: boolean, tick: number): number {
+    if (!this.canAllocateFd(pcb)) return -11;
     // 监听 socket 分配唯一 connId 并标记 isListen=true；监听端不预建 socketBuf 数据缓冲块（连接缓冲在 ACCEPT 时才按连接建），最后建 fd 并发 FD_CHANGE。
     const connId = this.nextConnId++;
     this.sockets.set(connId, { connId, isListen: true, pid: pcb.pid });
@@ -582,7 +601,12 @@ export class VirtualDevices {
     return freed;
   }
 
+  private canAllocateFd(pcb: PCB): boolean {
+    return pcb.fdTable.size < MAX_FD_PER_PROCESS;
+  }
+
   private allocateFd(pcb: PCB): number {
+    if (!this.canAllocateFd(pcb)) return -1;
     // 全局 nextFd 单调递增并跳过本进程已占用的 fd 编号，保证进程内 fd 唯一且新建句柄尽量不复用刚关闭的低位编号。
     while (pcb.fdTable.has(this.nextFd)) this.nextFd += 1;
     const fd = this.nextFd;
