@@ -802,6 +802,25 @@ describe('策略预设、选区公式、推断公式与场景计划扩展测试'
     expect(clusterOff.zoneScores['Z_NORMAL']).toBe(baseline.zoneScores['Z_NORMAL']);
   });
 
+  test('test_behavior_prior_matters_at_cold_start', () => {
+    // 固定同一组在线证据（4 个普通寿命样本，effTotal=4<6），唯一变量是行为标签。
+    // A2 关闭 behavior_trace 时标签退化为 BT_UNKNOWN；开启时 IO 重负载仍应影响先验与试探档。
+    const observed = {
+      fastCount: 0, normalCount: 4, slowCount: 0, windowSamples: 4,
+      overdueMidRaw: 0, overdueLongRaw: 0, onlineProfile: true,
+    };
+    const ioPrior = inferLifecycle({ ...observed, behaviorTag: 'BT_IO_HEAVY_TRANSIENT' });
+    const unknownPrior = inferLifecycle({ ...observed, behaviorTag: 'BT_UNKNOWN' });
+
+    expect(ioPrior.effectiveSamples).toBe(4);
+    expect(unknownPrior.effectiveSamples).toBe(4);
+    // 概率层：ALPHA=8 的虚拟先验在冷启动显著拉开 FAST 概率，而非等在线样本攒够后才有作用。
+    expect(ioPrior.pFastPermille).toBeGreaterThan(unknownPrior.pFastPermille + 150);
+    // 标签层：样本不足 6 时仅强方向行为执行冷启动试探；未知行为保持 UNKNOWN。
+    expect(ioPrior.lifeClass).toBe('FAST');
+    expect(unknownPrior.lifeClass).toBe('UNKNOWN');
+  });
+
   test('onTick 后台整理建议冷却与开关管辖、先验与行为优先级', () => {
     const g4 = new PolicyEngine();
     const zonesHigh = makeZones(['Z_FAST', 'Z_NORMAL', 'Z_SLOW'], 600);
