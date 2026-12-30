@@ -72,7 +72,7 @@ export class SyncIpc {
   semInit(pid: number, name: string, initialCount: number): void {
     // 信号量初始化幂等：已存在的信号量保留原 count 与 waitQueue，防止重复初始化覆盖正在使用的同步计数。
     const key = SyncIpc.mutexKey(pid, name);
-    if (!this.semaphores.has(key)) this.semaphores.set(key, { count: initialCount, waitQueue: [] });
+    if (!this.semaphores.has(key)) this.semaphores.set(key, { count: Number.isFinite(initialCount) ? Math.max(0, Math.floor(initialCount)) : 0, waitQueue: [] });
   }
 
   /** SEM_WAIT：有许可立即减 1 成功；否则 FIFO 挂起返回 false。 */

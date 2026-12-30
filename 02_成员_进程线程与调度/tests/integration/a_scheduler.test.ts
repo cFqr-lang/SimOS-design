@@ -1408,6 +1408,110 @@ describe('A 组差异化边界补充测试（v2.5.5）', () => {
       }
     }
   });
+it("exit_before_resume_compensates_unconsumed_sem_and_queue_wakeups", () => {
+    // 1) POP_Q 唤醒后未弹队列前被杀：队列里剩余的块应被递补唤醒的后继等待者取走，不得“有货死等”
+    {
+      const k = new Kernel({ cpuCount: 1, quantumTicks: 20, totalFrames: 1024, backgroundDaemons: false, rootSeed: 42 });
+      k.loadScript("pop_hold", [
+        { op: "POP_Q", queueName: "q_exit_win", saveAs: "got" },
+        { op: "LOOP", times: 5000, body: [{ op: "TOUCH", varName: "alive", costTicks: 1 }] },
+      ]);
+      k.loadScript("push_one", [
+        { op: "MALLOC", size: 256, saveAs: "b" },
+        { op: "PUSH_Q", queueName: "q_exit_win", varName: "b" },
+      ]);
+      const pcb = k.createProcess("qwin", 8100, 5, { pureCarrier: true, skipUserStackOnMain: true, mainScriptFunc: "host_idle_loop" });
+      k.terminateKse(pcb.kseIds[0]!);
+      const r1 = k.createKlt(8100, "pop_hold");
+      const r2 = k.createKlt(8100, "pop_hold");
+      k.createKlt(8100, "push_one");
+      let windowHit = false;
+      for (let i = 0; i < 200; i++) {
+        k.step(1);
+        const a1 = k.threads.getKse(r1)!, a2 = k.threads.getKse(r2)!;
+        const qLen = (k.memory as unknown as { queueBuffers: Map<string, number[]> }).queueBuffers.get("q_exit_win")?.length ?? 0;
+        if (qLen === 1 && a1.state === "READY" && a2.state === "BLOCKED" && (k.sync.queueWaiters.get("q_exit_win") ?? []).length === 1) {
+          windowHit = true;
+          break;
+        }
+      }
+      expect(windowHit).toBe(true);
+      k.terminateKse(r1);
+      k.step(800);
+      const a2 = k.threads.getKse(r2)!;
+      expect(a2.execContext.localVars.get("got") ?? 0).toBeGreaterThan(0);
+      expect((k.memory as unknown as { queueBuffers: Map<string, number[]> }).queueBuffers.get("q_exit_win")?.length ?? 0).toBe(0);
+      expect(k.verify()).toEqual([]);
+    }
+
+    // 2) SEM_POST 许可移交后未消费即退出：许可退回信号量给后继等待者，既不丢失也不多发
+    {
+      const k = new Kernel({ cpuCount: 1, quantumTicks: 20, totalFrames: 1024, backgroundDaemons: false, rootSeed: 42 });
+      k.loadScript("sem_take_once", [
+        { op: "SEM_WAIT", semName: "s_exit_win" },
+        { op: "MALLOC", size: 128, saveAs: "permitUsed" },
+        { op: "LOOP", times: 5000, body: [{ op: "TOUCH", varName: "alive", costTicks: 1 }] },
+      ]);
+      k.loadScript("sem_give_once", [{ op: "SEM_POST", semName: "s_exit_win" }]);
+      const pcb = k.createProcess("swin", 8300, 5, { pureCarrier: true, skipUserStackOnMain: true, mainScriptFunc: "host_idle_loop" });
+      k.terminateKse(pcb.kseIds[0]!);
+      k.sync.semInit(8300, "s_exit_win", 0);
+      const w1 = k.createKlt(8300, "sem_take_once");
+      k.createKlt(8300, "sem_give_once");
+      let windowHit = false;
+      for (let i = 0; i < 100; i++) {
+        k.step(1);
+        const a = k.threads.getKse(w1)!;
+        if (a.state === "READY" && a.execContext.pendingOp !== null) { windowHit = true; break; }
+      }
+      expect(windowHit).toBe(true);
+      k.terminateKse(w1);
+      const w2 = k.createKlt(8300, "sem_take_once");
+      k.step(400);
+      const w2ctx = k.threads.getKse(w2)!.execContext;
+      const sem = k.sync.semaphores.get("8300:s_exit_win")!;
+      expect(w2ctx.localVars.get("permitUsed")).toBeGreaterThan(0);
+      expect(w2ctx.pendingOp).toBeNull();
+      expect(sem.count).toBe(0);
+      expect(sem.waitQueue.length).toBe(0);
+      expect(k.verify()).toEqual([]);
+    }
+  });
+
+  it("irq2_after_acceptor_exit_before_resume_does_not_leak_fd_or_socket_buffer", () => {
+    for (const model of ["KLT", "ULT"] as const) {
+      const k = new Kernel({ cpuCount: 2, quantumTicks: 20, totalFrames: 1024, backgroundDaemons: false, rootSeed: 42 });
+      k.loadScript("accept_blk", [
+        { op: "SOCK", action: "LISTEN", saveFdAs: "lfd" },
+        { op: "SOCK", action: "ACCEPT", nonBlock: false, saveFdAs: "cfd", saveResultAs: "r" },
+      ]);
+      k.loadScript("keep_srv", [{ op: "LOOP", times: 60000, body: [{ op: "TOUCH", varName: "y", costTicks: 5 }] }]);
+      const pid = model === "KLT" ? 8501 : 8502;
+      const pcb = k.createProcess("srv_" + model, pid, 5, { pureCarrier: true, skipUserStackOnMain: true, mainScriptFunc: "keep_srv" });
+      let victim: number;
+      if (model === "KLT") {
+        victim = k.createKlt(pid, "accept_blk");
+        k.createKlt(pid, "keep_srv");
+      } else {
+        const host = pcb.kseIds[0]!;
+        victim = k.createUlt(pid, host, "accept_blk");
+        k.createUlt(pid, host, "keep_srv");
+      }
+      for (let i = 0; i < 200; i++) {
+        k.step(1);
+        const br = model === "KLT" ? k.threads.getKse(victim)!.blockReason : k.threads.getUcb(victim)!.blockReason;
+        if (br === "NET_POLL") break;
+      }
+      const fdBefore = pcb.fdTable.size;
+      const sockBefore = (k.devices as unknown as { sockets: Map<number, unknown> }).sockets.size;
+      const bufBefore = (k.devices as unknown as { socketBuf: Map<string, unknown> }).socketBuf.size;
+      if (model === "KLT") k.terminateKse(victim); else k.terminateUcb(victim);
+      k.step(120);
+      expect(pcb.exitTick).toBeNull(); // 进程仍存活，排除整进程 closeAll 掩盖
+      expect(pcb.fdTable.size).toBe(fdBefore);
+      expect((k.devices as unknown as { sockets: Map<number, unknown> }).sockets.size).toBe(sockBefore);
+      expect((k.devices as unknown as { socketBuf: Map<string, unknown> }).socketBuf.size).toBe(bufBefore);
+      expect(k.verify()).toEqual([]);
+    }
+  });
 });
-
-

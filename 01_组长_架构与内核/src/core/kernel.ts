@@ -853,8 +853,11 @@ export class Kernel {
   private terminateUcbEntity(ucb: UCB): void {
     // UCB 本体终止内部守卫：任何路径进入都保证同一 UCB 只被清扫一次。
     if (ucb.state === 'TERMINATED') return;
+    const ucbTag = `${ucb.pid}:u${ucb.utid}`;
+    // 退出补偿：若本流已被唤醒但还没完成 resumeBlockedCall 收尾（资源已移交、现场待恢复），先退回未消费资源再清场
+    this.compensateUnconsumedWakeOnExit(ucb.state, ucb.execContext, ucb.pid, ucbTag);
     // 以 UCB 标签 `${pid}:u${utid}` 调 sync.exit：其持有的锁转 ORPHANED（不唤醒等待者），自身从信号量与队列等待队列中移除，随后清空持锁集。
-    this.sync.exit(`${ucb.pid}:u${ucb.utid}`, ucb.heldMutexIds);
+    this.sync.exit(ucbTag, ucb.heldMutexIds);
     ucb.heldMutexIds.clear();
     // 释放 UCB 的用户栈物理块（kernelFreeInternal，原因 EXIT_RECLAIM）并置 0；再通知 M 释放该 holderTag 名下所有遗留未 free 的业务块。
     if (ucb.userStackBlockId > 0) {
@@ -874,15 +877,46 @@ export class Kernel {
         carrier.waitingMutexId = null;
       }
     }
-    // 所有物理帧、锁与宿主关联清理完毕后，最后由线程表把 UCB 五态置为 TERMINATED 并清阻塞字段。
+    // 所有物理帧、锁与宿主关联清理完毕后，最后由线程表把 UCB 五态置为 TERMINATED 并清阻塞字段与遗留阻塞现场。
+    ucb.execContext.pendingOp = null;
     this.threads.terminateUcb(ucb.utid);
+  }
+
+  /**
+   * 补偿“唤醒已发生、恢复收尾未执行”窗口内退出造成的资源丢失（仅处理 state === 'READY' 且挂 BLOCKING_SYSCALL pendingOp 的流）：
+   * - SEM_WAIT：semPost 直接移交许可（count 不增），退出前把本流未消费的许可退回信号量并唤醒下一位等待者；
+   * - POP_Q：PUSH_Q 已把队首弹出唤醒但块仍归队列，退出前递补唤醒下一位等待者去取（若块已被抢，被唤醒者会走抢空重挂继续排队）。
+   * 仍处 BLOCKED 排队态的普通阻塞流资源尚未移交，由 sync.exit 常规移出等待队列，不做补偿。
+   */
+  private compensateUnconsumedWakeOnExit(state: KSE['state'], ctx: ExecContext, pid: number, tag: string): void {
+    const op = ctx.pendingOp;
+    if (!op || op.kind !== 'BLOCKING_SYSCALL' || state !== 'READY') return;
+    if (op.syscallName === 'SEM_WAIT') {
+      const semName = String(op.argSnapshot.semName ?? '');
+      const semRec = this.sync.semaphores.get(SyncIpc.mutexKey(pid, semName));
+      // 防御：仅当本 tag 确实已从等待队列移出（确实拿到许可而非仍在排队）时才退还一个许可
+      if (!semRec || !semRec.waitQueue.includes(tag)) {
+        const nextTag = this.sync.semPost(pid, semName);
+        if (nextTag !== null) this.wakeByTag(nextTag, 'SEM_WAIT', 0);
+      }
+    } else if (op.syscallName === 'POP_Q') {
+      const queueName = String(op.argSnapshot.queueName ?? '');
+      const wl = this.sync.queueWaiters.get(queueName);
+      if (!wl || !wl.includes(tag)) {
+        const nextTag = this.sync.dequeueQueueWaiter(queueName);
+        if (nextTag !== undefined) this.wakeByTag(nextTag, 'POP_Q', null);
+      }
+    }
   }
 
   private terminateKseSelf(kse: KSE): void {
     // KSE 本体终止内部幂等守卫：确保栈释放与锁孤儿化只执行一次。
     if (kse.state === 'TERMINATED') return;
+    const kseTag = `${kse.pid}:${kse.kseId}`;
+    // 退出补偿：与 UCB 同规则，回收已移交但未在恢复阶段消费的许可/取货机会
+    this.compensateUnconsumedWakeOnExit(kse.state, kse.execContext, kse.pid, kseTag);
     // 以 KSE 标签 `${pid}:${kseId}` 清理同步持有关系（孤儿锁入 ORPHANED、移出信号量/队列等待表）并清空 heldMutexIds。
-    this.sync.exit(`${kse.pid}:${kse.kseId}`, kse.heldMutexIds);
+    this.sync.exit(kseTag, kse.heldMutexIds);
     kse.heldMutexIds.clear();
     // 分别释放 KSE 的内核栈与用户栈物理块（EXIT_RECLAIM）并立即把块号归零防二次释放（LWP 用户栈本为 0 自动跳过）。
     if (kse.kernelStackBlockId > 0) {
@@ -896,6 +930,7 @@ export class Kernel {
     // 通知 M 按 holderTag=`${pid}:${kseId}` 回收该 KSE 名下其余未显式释放的业务块；随后从第一级调度器 CPU 槽位和就绪队列摘除并置 TERMINATED。
     this.memory.releaseExitResourcesForHolder(`${kse.pid}:${kse.kseId}`, this.currentTick);
     this.scheduler.blockOrRemove(kse);
+    kse.execContext.pendingOp = null;
     this.threads.terminateKse(kse.kseId);
   }
 
@@ -1587,6 +1622,8 @@ export class Kernel {
       // 网络 IRQ2 唤醒处理：先按 execTag 定位执行流（已不存在则跳过），取出其执行上下文的 pendingOp 校验——必须是正在阻塞的 SOCK 系统调用才处理，防止过期事件误唤醒。
       const target = this.resolveExecutionByTag(event.execTag);
       if (!target) continue;
+      // 死流不物化连接：ACCEPT 等会创建真实 fd 与内核缓冲，必须在物化前过滤已终止的载体/UCB，避免给死流留下无主 fd 泄漏
+      if (target.carrier.state === 'TERMINATED' || (target.ucb && target.ucb.state === 'TERMINATED')) continue;
       const ctx = target.ucb ? target.ucb.execContext : target.carrier.execContext;
       const op = ctx.pendingOp;
       if (!op || op.kind !== 'BLOCKING_SYSCALL' || op.syscallName !== 'SOCK') continue;
