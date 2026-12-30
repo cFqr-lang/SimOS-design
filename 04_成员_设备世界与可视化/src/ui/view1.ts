@@ -14,7 +14,7 @@ import {
 import type { SaveOutcome } from './native_api';
 import {
   CellEffect, CompactFlow, INFRA_PAGE_COLORS, PAGE_CAT, RenderLike, ShareBarRenderer,
-  drawMatrix, getMatrixGeometry, pfnAtCanvasPoint, prepareSquareCanvas,
+  computePageCategory, drawMatrix, getMatrixGeometry, pfnAtCanvasPoint, prepareSquareCanvas,
 } from './matrixCanvas';
 import type { MatrixColorMode } from './matrixCanvas';
 import {
@@ -1462,31 +1462,11 @@ export class WorkbenchView {
     });
   }
 
-  // 基于公开只读接口派生每片物理页的用途分类（纯 UI 层缓存，随快照对象更换重算一次，不触碰内核任何状态）。
+  // 基于共享纯函数派生每片物理页的用途分类（按当前快照对象缓存，同一帧内多次重绘直接复用）。
   private getPageCategoryArray(): Uint8Array {
     const snap = this.currentSnap;
     if (this.pageCatCache && snap && this.pageCatCache.snap === snap) return this.pageCatCache.arr;
-    const total = this.matrixTotalFrames();
-    const arr = new Uint8Array(total);
-    arr.fill(PAGE_CAT.BIZ);
-    const mm = this.kernel.memory;
-    // 先按非 Slab 独占片组的存活块所属通道标出栈、页缓存与其他内核缓冲。
-    for (const b of mm.getAliveBlocks()) {
-      if (b.freed || b.isSlabSlot) continue;
-      let cat: number = PAGE_CAT.BIZ;
-      if (b.channel === 'USER_STACK' || b.channel === 'KERNEL_STACK') cat = PAGE_CAT.STACK;
-      else if (b.channel === 'KERNEL_BUFFER') {
-        cat = b.allocSiteId === 'kernel_page_cache@inode_page' ? PAGE_CAT.CACHE : PAGE_CAT.KERNEL_BUF;
-      }
-      for (const pfn of b.pfns) {
-        if (pfn >= 0 && pfn < total) arr[pfn] = cat;
-      }
-    }
-    // 内核 Slab 页（pageKind='KERNEL'）同样属于内核缓冲而非用户业务寿命页，归入中性内核缓冲色。
-    for (let pfn = 0; pfn < total; pfn += 1) {
-      const page = mm.getSlabPage(pfn);
-      if (page && page.pageKind === 'KERNEL') arr[pfn] = PAGE_CAT.KERNEL_BUF;
-    }
+    const arr = computePageCategory(this.matrixTotalFrames(), this.kernel.memory);
     this.pageCatCache = { snap: snap ?? null, arr };
     return arr;
   }

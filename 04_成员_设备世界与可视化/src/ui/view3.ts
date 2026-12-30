@@ -14,7 +14,8 @@ import type { ECharts, EChartsCoreOption } from 'echarts/core';
 import { LineChart } from 'echarts/charts';
 import { GridComponent, LegendComponent, LegendScrollComponent, TooltipComponent } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
-import { drawMatrix } from './matrixCanvas';
+import { INFRA_PAGE_COLORS, computePageCategory, drawMatrix } from './matrixCanvas';
+import type { MatrixColorMode } from './matrixCanvas';
 import {
   buildCsv, el, mustEl, saveTextContent, setText, showGlobalToast,
 } from './native_api';
@@ -557,6 +558,16 @@ export const VIEW3_HTML = `
         </div>
       </section>
     </div>
+    <div class="v3-matrix-legend-bar" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;padding:4px 8px;margin-bottom:6px;font-size:11px">
+      <div id="v3-matrix-legend-text" class="muted" style="display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 10px;line-height:1.4"></div>
+      <label style="display:inline-flex;align-items:center;gap:4px">
+        <span class="muted">小矩阵染色</span>
+        <select id="v3-matrix-color-mode" title="切换左右小矩阵染色口径（仅改变颜色显示，不改变任何分配）" style="font-size:11px;padding:1px 4px;border-radius:4px">
+          <option value="usage" selected>业务寿命 vs 基础设施</option>
+          <option value="zone">仅按寿命区归属</option>
+        </select>
+      </label>
+    </div>
 
     <div class="panel v3-main-panel">
       <div class="panel-header compact">
@@ -694,6 +705,9 @@ export const VIEW3_HTML = `
 export class CompareView {
   leftKernel!: Kernel;
   rightKernel!: Kernel;
+  // 小矩阵默认采用“业务寿命 vs 基础设施”口径，与视图一默认口径保持一致（纯展示层）。
+  private v3MatrixColorMode: MatrixColorMode = 'usage';
+  private v3CatCache: { key: string; left: Uint8Array; right: Uint8Array } | null = null;
   // 当前对比场景编号（默认 S2）、随机种子（默认 42）与本次计划允许运行的总 tick 时长
   private scenarioId: ScenarioId = 'S2';
   private seed = 42;
@@ -987,6 +1001,11 @@ export class CompareView {
     mustEl<HTMLButtonElement>('btn-v3-step').addEventListener('click', () => {
       this.stepBoth(100, true);
       this.refreshAllPanels(true);
+    });
+    mustEl<HTMLSelectElement>('v3-matrix-color-mode').addEventListener('change', (event) => {
+      const v = (event.target as HTMLSelectElement).value;
+      this.v3MatrixColorMode = v === 'zone' ? 'zone' : 'usage';
+      this.refreshAllPanels(false);
     });
     // 点击“导出实验 CSV”：异步执行导出并显示结果反馈；若 Promise 拒绝则更新状态栏并弹警告 Toast
     mustEl<HTMLButtonElement>('btn-export-csv').addEventListener('click', () => {
@@ -1289,6 +1308,30 @@ export class CompareView {
     setL('c4-ro', `${mR.oomRejectCount}`);
   }
 
+  // 更新小矩阵下方的紧凑颜色图例说明（随染色口径切换）。
+  private updateV3MatrixLegend(): void {
+    const host = mustEl('v3-matrix-legend-text');
+    host.replaceChildren();
+    const addSwatch = (hex: string, label: string): void => {
+      const wrap = el('span', 'legend-chip');
+      const sw = el('i', 'swatch');
+      sw.style.backgroundColor = hex;
+      wrap.append(sw, document.createTextNode(label));
+      host.appendChild(wrap);
+    };
+    if (this.v3MatrixColorMode === 'usage') {
+      addSwatch('#E69F00', '快区业务');
+      addSwatch('#2FA36B', '普通区业务');
+      addSwatch('#3B82F6', '慢区业务');
+      addSwatch(INFRA_PAGE_COLORS.cache, '页缓存');
+      addSwatch(INFRA_PAGE_COLORS.kernelBuf, '套接字/内核缓冲');
+      addSwatch(INFRA_PAGE_COLORS.stack, '栈页');
+      host.appendChild(document.createTextNode('（灰蓝为固定回退基础设施页，彩块为业务寿命页）'));
+    } else {
+      host.appendChild(document.createTextNode('按各页所属寿命区账本归属染色（普通区内基础设施与业务页同为该区色）；斜线=内核栈，深灰=FreePool。'));
+    }
+  }
+
   // 刷新左右小矩阵卡片信息、两张物理页小矩阵、进度条提示、对比表与图例数值，可选一并重绘四张曲线图
   private refreshAllPanels(drawChartsToo: boolean): void {
     // 读取左右内核完整快照与对应策略预设对象，并取内存快照中的 FreePool 剩余片数用于副文本显示
@@ -1335,6 +1378,21 @@ export class CompareView {
     };
     const leftCanvas = mustEl<HTMLCanvasElement>('v3-left-matrix');
     const rightCanvas = mustEl<HTMLCanvasElement>('v3-right-matrix');
+    let leftCat: Uint8Array | undefined;
+    let rightCat: Uint8Array | undefined;
+    if (this.v3MatrixColorMode === 'usage') {
+      const tickKey = `${leftSnap.tick}:${rightSnap.tick}:${leftSnap.config.policyGroup}:${rightSnap.config.policyGroup}`;
+      if (!this.v3CatCache || this.v3CatCache.key !== tickKey) {
+        this.v3CatCache = {
+          key: tickKey,
+          left: computePageCategory(leftSnap.memory.zoneIndex.length, this.leftKernel.memory),
+          right: computePageCategory(rightSnap.memory.zoneIndex.length, this.rightKernel.memory),
+        };
+      }
+      leftCat = this.v3CatCache.left;
+      rightCat = this.v3CatCache.right;
+    }
+    this.updateV3MatrixLegend();
     drawMatrix(leftCanvas, {
       snap: leftSnap.memory,
       zones: leftSnap.zoneConfigs,
@@ -1345,6 +1403,8 @@ export class CompareView {
       ts: 0,
       showFlags: true,
       cssSizeHint: calcMiniSize(leftCanvas),
+      colorMode: this.v3MatrixColorMode,
+      pageCategory: leftCat,
     });
     drawMatrix(rightCanvas, {
       snap: rightSnap.memory,
@@ -1356,6 +1416,8 @@ export class CompareView {
       ts: 0,
       showFlags: true,
       cssSizeHint: calcMiniSize(rightCanvas),
+      colorMode: this.v3MatrixColorMode,
+      pageCategory: rightCat,
     });
 
     // 更新 tick 数字、进度组件的悬浮提示 title 以及 dataset.tick / dataset.synced 同步状态标记
