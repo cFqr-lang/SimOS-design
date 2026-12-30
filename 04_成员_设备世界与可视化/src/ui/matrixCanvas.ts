@@ -273,6 +273,37 @@ export const INFRA_PAGE_COLORS = {
   stack: '#8E9BAE',
 } as const;
 
+// 派生页用途分类所需的最小只读接口（视图一主矩阵与视图三左右小矩阵共用同一逻辑，避免口径漂移）。
+interface PageCategorySource {
+  getAliveBlocks(): ReadonlyArray<{
+    freed: boolean; isSlabSlot: boolean; channel: string; allocSiteId: string; pfns: readonly number[];
+  }>;
+  getSlabPage(pfn: number): { pageKind: string } | undefined;
+}
+
+// 基于公开只读接口派生每片物理页的用途分类（纯 UI 展示层计算，不触碰内核任何可变状态）。
+export function computePageCategory(totalFrames: number, mm: PageCategorySource): Uint8Array {
+  const arr = new Uint8Array(totalFrames);
+  arr.fill(PAGE_CAT.BIZ);
+  for (const b of mm.getAliveBlocks()) {
+    if (b.freed || b.isSlabSlot) continue;
+    let cat: number = PAGE_CAT.BIZ;
+    if (b.channel === 'USER_STACK' || b.channel === 'KERNEL_STACK') cat = PAGE_CAT.STACK;
+    else if (b.channel === 'KERNEL_BUFFER') {
+      cat = b.allocSiteId === 'kernel_page_cache@inode_page' ? PAGE_CAT.CACHE : PAGE_CAT.KERNEL_BUF;
+    }
+    for (const pfn of b.pfns) {
+      if (pfn >= 0 && pfn < totalFrames) arr[pfn] = cat;
+    }
+  }
+  // 内核 Slab 页（pageKind='KERNEL'）属于内核缓冲而非用户业务寿命页，归入中性内核缓冲色。
+  for (let pfn = 0; pfn < totalFrames; pfn += 1) {
+    const page = mm.getSlabPage(pfn);
+    if (page && page.pageKind === 'KERNEL') arr[pfn] = PAGE_CAT.KERNEL_BUF;
+  }
+  return arr;
+}
+
 // 矩阵一次绘制的全部输入参数：内存快照、分区配置、视口变换与交互高亮。
 export interface DrawMatrixOptions {
   snap: RenderLike;
