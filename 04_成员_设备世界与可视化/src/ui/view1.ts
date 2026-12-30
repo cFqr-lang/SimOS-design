@@ -13,9 +13,10 @@ import {
 } from './native_api';
 import type { SaveOutcome } from './native_api';
 import {
-  CellEffect, CompactFlow, RenderLike, ShareBarRenderer,
+  CellEffect, CompactFlow, INFRA_PAGE_COLORS, PAGE_CAT, RenderLike, ShareBarRenderer,
   drawMatrix, getMatrixGeometry, pfnAtCanvasPoint, prepareSquareCanvas,
 } from './matrixCanvas';
+import type { MatrixColorMode } from './matrixCanvas';
 import {
   CUSTOM_SCRIPT_OPTIONS, estimateStackFrames,
   spawnCustomThreads, spawnScenarioMatchedThreads,
@@ -78,6 +79,10 @@ export const VIEW1_HTML = `
         <div class="matrix-header-left">
           <h2>64×64 物理页片矩阵</h2>
           <span id="matrix-mode-label" class="muted" style="font-size:11px">ZONES</span>
+          <select id="matrix-color-mode" title="切换矩阵染色口径（仅改变显示颜色，不改变任何物理分配）" style="font-size:11px;padding:1px 4px;border-radius:4px">
+            <option value="usage" selected>染色：业务寿命 vs 基础设施</option>
+            <option value="zone">染色：仅按寿命区归属</option>
+          </select>
         </div>
         <div class="matrix-header-right">
           <span id="matrix-zoom-label">缩放 1.0×</span>
@@ -86,12 +91,12 @@ export const VIEW1_HTML = `
             <summary>图例</summary>
             <div class="reason-popover matrix-legend-popover">
               <div class="matrix-legend">
-                <span class="legend-chip"><i class="swatch swatch-free"></i>FreePool 深灰</span>
+                <span class="legend-chip"><i class="swatch swatch-free"></i>FreePool 空闲</span>
                 <span id="matrix-zone-legend" style="display:inline-flex;flex-wrap:wrap;gap:4px 9px"></span>
-                <span class="legend-chip"><i class="swatch swatch-global"></i>owner=-2 灰蓝</span>
                 <span class="legend-chip"><i class="swatch swatch-stack"></i>内核栈斜线</span>
                 <span class="legend-chip"><i class="swatch swatch-dma"></i>DMA 红点</span>
                 <span class="legend-chip"><i class="swatch swatch-shared"></i>共享页框</span>
+                <div id="matrix-legend-note" class="muted" style="font-size:11px;line-height:1.5;flex-basis:100%"></div>
                 <span class="muted">滚轮缩放 · 拖拽平移 · 双击复位 · 点击查看页片详情</span>
               </div>
             </div>
@@ -107,6 +112,7 @@ export const VIEW1_HTML = `
           <div class="tt-row"><span>slotSize 尺寸档</span><span id="tt-slot"></span></div>
           <div class="tt-row"><span>liveSlots / totalSlots</span><span id="tt-live"></span></div>
           <div class="tt-row"><span>pageLifeClass</span><span id="tt-life"></span></div>
+          <div class="tt-row"><span>页用途分类</span><span id="tt-usage"></span></div>
           <div class="tt-row"><span>fillPermille 占用率</span><span id="tt-fill"></span></div>
         </div>
       </div>
@@ -397,6 +403,9 @@ export class WorkbenchView {
   private tickDebt = 0;
   // 矩阵画布 CSS 边长、缩放倍数、平移偏移与悬停 PFN 状态。
   private matrixCssSize = 480;
+  // 默认采用“业务寿命 vs 基础设施”细分口径，避免固定落普通区的基础设施页掩盖业务分区效果（纯展示层，不改内核归属）。
+  private matrixColorMode: MatrixColorMode = 'usage';
+  private pageCatCache: { snap: unknown; arr: Uint8Array } | null = null;
   private scale = 1;
   private panX = 0;
   private panY = 0;
@@ -717,6 +726,14 @@ export class WorkbenchView {
 
     // 矩阵“复位视图”按钮与详情弹窗关闭途径：右上角 ×、点击遮罩空白处、按 Escape 键。
     mustEl('btn-matrix-reset-view').addEventListener('click', () => this.resetMatrixView());
+    mustEl<HTMLSelectElement>('matrix-color-mode').addEventListener('change', (event) => {
+      const v = (event.target as HTMLSelectElement).value;
+      this.matrixColorMode = v === 'zone' ? 'zone' : 'usage';
+      if (this.currentSnap) {
+        this.updateMatrixZoneLegend(this.currentSnap.zoneConfigs);
+        this.drawCurrentMatrix(this.lastFrameTs);
+      }
+    });
     mustEl('btn-close-page-modal').addEventListener('click', () => this.closePageModal());
     mustEl('page-modal').addEventListener('click', (event) => {
       if (event.target === mustEl('page-modal')) this.closePageModal();
@@ -967,6 +984,7 @@ export class WorkbenchView {
     setText(mustEl('tt-slot'), info.slotLabel);
     setText(mustEl('tt-live'), info.liveLabel);
     setText(mustEl('tt-life'), info.lifeLabel);
+    setText(mustEl('tt-usage'), this.pageUsageLabel(this.getPageCategoryArray()[pfn] ?? PAGE_CAT.BIZ, info.flags));
     setText(mustEl('tt-fill'), info.fillLabel);
 
     // 把鼠标逻辑坐标换算回 stage 容器内的像素坐标。
@@ -1439,7 +1457,46 @@ export class WorkbenchView {
       flows: this.flows,
       highlightPfn: this.hoverPfn,
       showFlags: true,
+      colorMode: this.matrixColorMode,
+      pageCategory: this.matrixColorMode === 'usage' ? this.getPageCategoryArray() : undefined,
     });
+  }
+
+  // 基于公开只读接口派生每片物理页的用途分类（纯 UI 层缓存，随快照对象更换重算一次，不触碰内核任何状态）。
+  private getPageCategoryArray(): Uint8Array {
+    const snap = this.currentSnap;
+    if (this.pageCatCache && snap && this.pageCatCache.snap === snap) return this.pageCatCache.arr;
+    const total = this.matrixTotalFrames();
+    const arr = new Uint8Array(total);
+    arr.fill(PAGE_CAT.BIZ);
+    const mm = this.kernel.memory;
+    // 先按非 Slab 独占片组的存活块所属通道标出栈、页缓存与其他内核缓冲。
+    for (const b of mm.getAliveBlocks()) {
+      if (b.freed || b.isSlabSlot) continue;
+      let cat: number = PAGE_CAT.BIZ;
+      if (b.channel === 'USER_STACK' || b.channel === 'KERNEL_STACK') cat = PAGE_CAT.STACK;
+      else if (b.channel === 'KERNEL_BUFFER') {
+        cat = b.allocSiteId === 'kernel_page_cache@inode_page' ? PAGE_CAT.CACHE : PAGE_CAT.KERNEL_BUF;
+      }
+      for (const pfn of b.pfns) {
+        if (pfn >= 0 && pfn < total) arr[pfn] = cat;
+      }
+    }
+    // 内核 Slab 页（pageKind='KERNEL'）同样属于内核缓冲而非用户业务寿命页，归入中性内核缓冲色。
+    for (let pfn = 0; pfn < total; pfn += 1) {
+      const page = mm.getSlabPage(pfn);
+      if (page && page.pageKind === 'KERNEL') arr[pfn] = PAGE_CAT.KERNEL_BUF;
+    }
+    this.pageCatCache = { snap: snap ?? null, arr };
+    return arr;
+  }
+
+  private pageUsageLabel(cat: number, flags: number): string {
+    if (cat === PAGE_CAT.STACK) return '栈基础设施页（USER_STACK / KERNEL_STACK）';
+    if (cat === PAGE_CAT.CACHE) return '内核页缓存（固定回退普通区，可 LRU 回收）';
+    if (cat === PAGE_CAT.KERNEL_BUF) return '套接字/内核缓冲（固定回退普通区）';
+    if (flags & 8) return 'G3 区私有空闲配额片';
+    return '业务寿命分流页（经在线寿命推断选区）';
   }
 
   // 更新底部 5 个核心指标胶囊与“持锁异常退出”告警徽标（仅在大于 0 时显示告警）。
@@ -1491,9 +1548,9 @@ export class WorkbenchView {
     }
   }
 
-  // 更新矩阵图例中的寿命区色块项；按分区 id+颜色签名去重，仅在分区结构变化时重建。
+  // 更新矩阵图例中的寿命区色块项；按分区 id+颜色+着色口径签名去重，仅在分区结构或口径变化时重建。
   private updateMatrixZoneLegend(zones: readonly ZoneConfig[]): void {
-    const sig = zones.map((z) => z.id + z.colorHex).join('|');
+    const sig = zones.map((z) => z.id + z.colorHex).join('|') + '#' + this.matrixColorMode;
     if (sig === this.lifeZoneLegendSig) return;
     this.lifeZoneLegendSig = sig;
     const host = mustEl('matrix-zone-legend');
@@ -1503,8 +1560,26 @@ export class WorkbenchView {
       chip.title = `${z.labelName} · ${z.classBucket}`;
       const sw = el('i', 'swatch');
       sw.style.backgroundColor = z.colorHex;
-      chip.append(sw, document.createTextNode(`${z.shortName}区`));
+      chip.append(sw, document.createTextNode(this.matrixColorMode === 'usage' ? `${z.shortName}区业务页` : `${z.shortName}区`));
       host.appendChild(chip);
+    }
+    const note = mustEl('matrix-legend-note');
+    if (this.matrixColorMode === 'usage') {
+      const infra: Array<[string, string]> = [
+        [INFRA_PAGE_COLORS.cache, '页缓存'],
+        [INFRA_PAGE_COLORS.kernelBuf, '套接字/内核缓冲'],
+        [INFRA_PAGE_COLORS.stack, '栈页'],
+      ];
+      for (const [hex, text] of infra) {
+        const chip = el('span', 'legend-chip');
+        const sw = el('i', 'swatch');
+        sw.style.backgroundColor = hex;
+        chip.append(sw, document.createTextNode(text));
+        host.appendChild(chip);
+      }
+      setText(note, '注：基础设施页（页缓存/套接字/栈）按方案固定落普通回退区、不参与寿命学习，故用中性色单独显示；上方动态份额条仍显示各区账本真实持有页数占比。');
+    } else {
+      setText(note, '注：当前为纯区归属口径，普通区内的基础设施回退页与业务普通寿命页统一显示为绿色。');
     }
   }
 

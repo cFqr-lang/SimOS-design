@@ -254,6 +254,25 @@ function drawOverlayEffects(
   }
 }
 
+// 矩阵着色口径：zone=严格按所属寿命区染色；usage=区分业务寿命页与固定回退的基础设施页。
+export type MatrixColorMode = 'zone' | 'usage';
+
+// 页用途分类编码（纯 UI 展示层使用，由视图一根据公开只读接口派生，不属于内核契约）。
+export const PAGE_CAT = {
+  FREE: 0,
+  BIZ: 1,
+  CACHE: 2,
+  KERNEL_BUF: 3,
+  STACK: 4,
+} as const;
+
+// 基础设施页专用低饱和冷灰/蓝灰色阶（与快橙/普通绿/慢蓝业务色彻底错开，并按浅→深区分用途）。
+export const INFRA_PAGE_COLORS = {
+  cache: '#D5E5E8',
+  kernelBuf: '#C3CBD8',
+  stack: '#8E9BAE',
+} as const;
+
 // 矩阵一次绘制的全部输入参数：内存快照、分区配置、视口变换与交互高亮。
 export interface DrawMatrixOptions {
   snap: RenderLike;
@@ -269,6 +288,9 @@ export interface DrawMatrixOptions {
   showFlags?: boolean;
   // 显式指定目标画布 CSS 边长；容器处于 hidden 态时用此提示避免回退到默认 480px 导致迷你矩阵被居中裁剪。
   cssSizeHint?: number;
+  // 可选着色口径与页用途分类数组；缺省 colorMode='zone' 时完全保持原有染色行为。
+  colorMode?: MatrixColorMode;
+  pageCategory?: Uint8Array;
 }
 
 // 绘制物理页片染色矩阵主入口：铺底色、按优先级填色、叠加标志纹理、动效与悬停框。
@@ -325,8 +347,16 @@ export function drawMatrix(canvas: HTMLCanvasElement, options: DrawMatrixOptions
         // zoneIndex=254 或 owner=-2：全局混放策略占用统一灰蓝，绝不伪装寿命区颜色。
         color = GLOBAL_OWNER_COLOR;
       } else if (zi >= 0 && zi < palettes.length) {
-        // 正常寿命分区业务占用：按所属区色板与占用率桶选色。
-        color = palettes[zi]?.[bucket] ?? zones[zi]?.colorHex ?? '#38BDF8';
+        // 寿命区占用：默认按所属区色板与占用率桶选色；usage 口径下把固定落回退区的基础设施页单独染中性色。
+        if (options.colorMode === 'usage' && options.pageCategory && pfn < options.pageCategory.length) {
+          const cat = options.pageCategory[pfn];
+          if (cat === PAGE_CAT.CACHE) color = INFRA_PAGE_COLORS.cache;
+          else if (cat === PAGE_CAT.KERNEL_BUF) color = INFRA_PAGE_COLORS.kernelBuf;
+          else if (cat === PAGE_CAT.STACK) color = INFRA_PAGE_COLORS.stack;
+          else color = palettes[zi]?.[bucket] ?? zones[zi]?.colorHex ?? '#38BDF8';
+        } else {
+          color = palettes[zi]?.[bucket] ?? zones[zi]?.colorHex ?? '#38BDF8';
+        }
       }
       ctx.fillStyle = color;
       ctx.fillRect(x, y, drawSize, drawSize);
