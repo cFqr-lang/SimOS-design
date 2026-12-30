@@ -1254,8 +1254,8 @@ export class WorkbenchView {
     const span = target - startTick;
     try {
       while (this.kernel.tick < target) {
-        // 每批最多推进 200 tick，随后更新进度条并通过 setTimeout(0) 让出主线程保持界面响应。
-        const n = Math.min(200, target - this.kernel.tick);
+        // 每批最多推进 40 tick（约 8~12ms 计算量）即让出主线程渲染一帧进度条，避免大批次造成 200ms 级顿挫；分批顺序 step 结果与整批完全一致。
+        const n = Math.min(40, target - this.kernel.tick);
         this.kernel.step(n);
         const done = this.kernel.tick - startTick;
         const pct = span > 0 ? (done * 100) / span : 100;

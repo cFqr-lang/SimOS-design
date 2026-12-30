@@ -751,7 +751,7 @@ export class Kernel {
   spawnKthread(scriptFunc: string, pid?: number): number {
     // spawnKthread 未指定 pid 时自动挑选 800,000 以上的空闲 pid 建立 KERNEL_DAEMON 进程壳并发 EXEC 事件，再在其中派生唯一一个 KTHREAD。
     if (pid === undefined) {
-      let targetPid = 800_000 + this.threads.allKses().length + this.spawnQueue.size;
+      let targetPid = 800_000 + this.threads.countAllKses() + this.spawnQueue.size;
       while (this.processes.get(targetPid)) targetPid += 1;
       this.processes.create({
         pid: targetPid, programName: `KernelThread_${targetPid}`, priority: 5,
@@ -1551,15 +1551,15 @@ export class Kernel {
   }
 
   private wakeSleepingEntities(tick: number): void {
-    // 常规 SLEEP 定时唤醒：遍历 KSE 时跳过世界直驱、非 BLOCKED、非 SLEEP 的项，只把 blockUntilTick 为正且已到期的 KSE 经 scheduler.wake 唤醒为 READY 并入就绪队列。
-    for (const kse of this.threads.allKses()) {
+    // 常规 SLEEP 定时唤醒：遍历活跃 KSE（TERMINATED 因 state 非 BLOCKED 原本也会跳过），跳过世界直驱、非 SLEEP 的项，只把到期 KSE 唤醒。
+    for (const kse of this.threads.liveKses()) {
       if (kse.worldDriven || kse.state !== 'BLOCKED' || kse.blockReason !== 'SLEEP') continue;
       if (kse.blockUntilTick > 0 && kse.blockUntilTick !== -1 && kse.blockUntilTick <= tick) {
         this.scheduler.wake(kse);
       }
     }
     // UCB 级 SLEEP 唤醒：用户级 SLEEP（如 ULT 的 MALLOC 20 tick OOM 等待）只把 UCB 置回 READY 并清阻塞与连带标记，不需要唤醒或改动宿主 KSE 的调度状态。
-    for (const ucb of this.threads.allUcbs()) {
+    for (const ucb of this.threads.liveUcbs()) {
       if (ucb.state !== 'BLOCKED' || ucb.blockReason !== 'SLEEP') continue;
       if (ucb.blockUntilTick > 0 && ucb.blockUntilTick <= tick) {
         ucb.state = 'READY';
@@ -1648,8 +1648,8 @@ export class Kernel {
   // ---------------------------------------------------------------------------
 
   private scheduleAndRun(tick: number): void {
-    // 阶段 3 开始：取出全部 KSE 交第一级调度器做选核与优先级抢占判定，返回本 tick 各核 RUNNING 列表 selected 与发生真实切换切入的列表 switchedIn。
-    const kses = this.threads.allKses();
+    // 阶段 3 开始：取出全部未终止 KSE 交第一级调度器做选核与抢占判定（调度器对 TERMINATED 只做冗余清核，排除死实体不改变调度结果且避免随历史线程数线性退化）。
+    const kses = this.threads.liveKses();
     const { selected, switchedIn } = this.scheduler.scheduleDetailed(kses);
     // 切换内核债务规则（方案 §3.2.3）：只有真实发生上下文切换切入的 KSE 才计 +3 tick 切换债——同时加 kse.kernelDebtTicks 与全局 kernelGlobalDebtTotal；主动 yield 免计切换因此不在 switchedIn 中。
     for (const kse of switchedIn) {
@@ -1735,7 +1735,7 @@ export class Kernel {
     }
 
     // 调用二级调度器 UltDispatcher.next 选出本 tick 在该载体上运行的 UCB（内部处理阻塞代理收尾优先、Fiber 不抢占与 5 tick 子时间片轮转）。
-    const target = this.dispatcher.next(carrier, this.threads.allUcbs());
+    const target = this.dispatcher.next(carrier, this.threads.liveUcbs());
     if (!target) {
       // 若没有可运行的 UCB（全部阻塞/睡眠），调用 putCarrierToSleepIfAllUcbAsleep 视情况让宿主一并入睡，本 tick 返回 false 不计用户执行预算。
       this.putCarrierToSleepIfAllUcbAsleep(carrier, boundUcbs);
@@ -2271,18 +2271,21 @@ export class Kernel {
   private refreshPidStatesAndMutexes(pid: number): void {
     const pcb = this.processes.get(pid);
     if (!pcb) return;
-    // 刷新进程派生五态与持锁汇总：先清空 pcb.mutexHeld，再遍历该进程所有 KSE 和 UCB，把非终止执行流的 heldMutexIds 汇总进来。
+    // 只遍历活跃 KSE/UCB 汇总持锁与非终止状态集合；deriveState 仅按优先级做存在性判定（includes 与 some 非终止），
+    // 去重后的非终止状态数组与原含重复项数组判定结果严格一致。全终止时补单个 TERMINATED 占位，无子流时传空数组。
     pcb.mutexHeld.clear();
-    const states: KSE['state'][] = [];
-    // 把每个 KSE 的 state 收集到 states 数组；随后把每个 UCB 的 state 也收集进来，一并传给 ProcessTable.deriveState 按优先级聚合出 PCB 的 RUNNING/READY/NEW/BLOCKED/TERMINATED。
-    for (const kse of this.threads.byPid(pid)) {
-      if (kse.state !== 'TERMINATED') for (const m of kse.heldMutexIds) pcb.mutexHeld.add(m);
-      states.push(kse.state);
+    const nonTermStates = new Set<KSE['state']>();
+    for (const kse of this.threads.liveKsesByPid(pid)) {
+      for (const m of kse.heldMutexIds) pcb.mutexHeld.add(m);
+      nonTermStates.add(kse.state);
     }
-    for (const ucb of this.threads.ucbsByPid(pid)) {
-      if (ucb.state !== 'TERMINATED') for (const m of ucb.heldMutexIds) pcb.mutexHeld.add(m);
-      states.push(ucb.state);
+    for (const ucb of this.threads.liveUcbsByPid(pid)) {
+      for (const m of ucb.heldMutexIds) pcb.mutexHeld.add(m);
+      nonTermStates.add(ucb.state);
     }
+    const states: KSE['state'][] = nonTermStates.size > 0
+      ? [...nonTermStates]
+      : (this.threads.hasAnyKseOrUcbChild(pid) ? ['TERMINATED'] : []);
     this.processes.deriveState(pid, states, this.currentTick);
   }
 
@@ -2290,14 +2293,14 @@ export class Kernel {
     let busySlotsSum = 0;
     // tick 收尾对账：遍历全部进程（按 pid 升序），分别收集非世界直驱的 KSE 列表与 UCB 列表作为状态派生依据。
     for (const pcb of this.processes.all()) {
-      const kses = this.threads.byPid(pcb.pid).filter((k) => !k.worldDriven);
-      const ucbs = this.threads.ucbsByPid(pcb.pid);
-      const states: KSE['state'][] = [];
+      const kses = this.threads.liveKsesByPid(pcb.pid).filter((k) => !k.worldDriven);
+      const ucbs = this.threads.liveUcbsByPid(pcb.pid);
+      const nonTermStates = new Set<KSE['state']>();
       pcb.mutexHeld.clear();
-      // 遍历本进程非世界直驱 KSE：收集其状态与持有锁，并累计处于 DISK_IO 或 NET_POLL 阻塞的 tick 数——既加进程累计字段 diskIoBlockTotalTicks/netBlockTotalTicks，又加 20 tick 窗口增量 winDiskByPid/winNetByPid。
+      // 遍历本进程活跃非世界直驱 KSE：收集非终止状态集合与持锁，并累计 DISK_IO / NET_POLL 阻塞 tick（TERMINATED 本就全部跳过）。
       for (const kse of kses) {
-        states.push(kse.state);
-        if (kse.state !== 'TERMINATED') for (const m of kse.heldMutexIds) pcb.mutexHeld.add(m);
+        nonTermStates.add(kse.state);
+        for (const m of kse.heldMutexIds) pcb.mutexHeld.add(m);
         if (kse.state === 'BLOCKED' && kse.blockReason === 'DISK_IO') {
           pcb.diskIoBlockTotalTicks += 1;
           this.winDiskByPid.set(pcb.pid, (this.winDiskByPid.get(pcb.pid) ?? 0) + 1);
@@ -2306,13 +2309,15 @@ export class Kernel {
           pcb.netBlockTotalTicks += 1;
           this.winNetByPid.set(pcb.pid, (this.winNetByPid.get(pcb.pid) ?? 0) + 1);
         }
-        if (kse.state === 'RUNNING' || kse.state === 'READY') busySlotsSum += 0;
       }
-      // 遍历 UCB 补充其状态与持锁集合后调用 deriveState 计算进程五态；若 pcb.exitTick 已写入（说明已完成退出清算）则强制锁定为 TERMINATED，防止空子状态聚合出现回跳。
+      // 遍历活跃 UCB 补充状态与持锁集合；非终止状态集合去重压缩后与 deriveState 优先级判定严格等价。
       for (const ucb of ucbs) {
-        states.push(ucb.state);
-        if (ucb.state !== 'TERMINATED') for (const m of ucb.heldMutexIds) pcb.mutexHeld.add(m);
+        nonTermStates.add(ucb.state);
+        for (const m of ucb.heldMutexIds) pcb.mutexHeld.add(m);
       }
+      const states: KSE['state'][] = nonTermStates.size > 0
+        ? [...nonTermStates]
+        : (this.threads.hasNonWorldKseOrUcbChild(pcb.pid) ? ['TERMINATED'] : []);
       this.processes.deriveState(pcb.pid, states, tick);
       if (pcb.exitTick !== null) pcb.state = 'TERMINATED';
 
@@ -2348,7 +2353,7 @@ export class Kernel {
 
       // 每 20 tick 汇总发送一次 SCHED_STAT 监控事件：仅当进程仍有活跃 KSE 或本窗口有过 CPU 使用时发送，携带 CPU 增量、磁盘/网络阻塞增量、20 tick 窗口宽度与活跃 KSE 数。
       if (tick % 20 === 0) {
-        const activeKseCount = kses.filter((k) => k.state !== 'TERMINATED').length;
+        const activeKseCount = kses.length; // kses 已为实时过滤 TERMINATED 的非世界活跃列表
         if (activeKseCount > 0 || this.winCpuByPid.get(pcb.pid)) {
           this.emitKernelEvent({
             type: 'SCHED_STAT',
@@ -2384,12 +2389,12 @@ export class Kernel {
       ? 1000 : Math.floor(this.mallocMacroSuccess * 1000 / Math.max(1, this.mallocMacroTotal));
     // 统计仍处于 SPAWN_STACK_RETRY 挂起且剩余数 >0 的未终止 KSE 与 UCB 个数，与外部派生重试队列长度 spawnQueue.size 相加得到期末仍挂起的派生请求总数 spawnPendingAtEnd。
     let spawnStackRetries = 0;
-    for (const kse of this.threads.allKses()) {
-      if (kse.state !== 'TERMINATED' && kse.execContext.pendingOp?.kind === 'SPAWN_STACK_RETRY'
+    for (const kse of this.threads.liveKses()) {
+      if (kse.execContext.pendingOp?.kind === 'SPAWN_STACK_RETRY'
           && kse.execContext.pendingOp.remaining > 0) spawnStackRetries += 1;
     }
-    for (const ucb of this.threads.allUcbs()) {
-      if (ucb.state !== 'TERMINATED' && ucb.execContext.pendingOp?.kind === 'SPAWN_STACK_RETRY'
+    for (const ucb of this.threads.liveUcbs()) {
+      if (ucb.execContext.pendingOp?.kind === 'SPAWN_STACK_RETRY'
           && ucb.execContext.pendingOp.remaining > 0) spawnStackRetries += 1;
     }
     // 汇总指标快照：在 M.getMetricsSnapshot() 基础上叠加时钟时长、准入率、完成执行流数、KSE 切换数（调度器口径）与 ULT 切换数（二级调度器口径）、内核债务总账、连带阻塞 tick、中断数与异常锁计数等。
@@ -2688,8 +2693,8 @@ export class Kernel {
   runManualCompact(): CompactReport {
     // 手动触发全局内存整理：挑选第一个非世界直驱且未终止的 KSE 作为整理发起者 callerKseId（找不到则记 0），对全部区域 ALL 最多回收 16 页执行 M.compact。
     let callerKseId = 0;
-    for (const kse of this.threads.allKses()) {
-      if (!kse.worldDriven && kse.state !== 'TERMINATED') { callerKseId = kse.kseId; break; }
+    for (const kse of this.threads.liveKses()) {
+      if (!kse.worldDriven) { callerKseId = kse.kseId; break; }
     }
     return this.memory.compact('ALL', 16, callerKseId, false);
   }
@@ -2713,7 +2718,7 @@ export class Kernel {
     let hostPid = this.findHostPidForInjection();
     if (hostPid < 0) {
       hostPid = this.processes.allocatePid();
-      if (hostPid >= 900_000) hostPid = 700_000 + this.threads.allKses().length;
+      if (hostPid >= 900_000) hostPid = 700_000 + this.threads.countAllKses();
       while (this.processes.get(hostPid)) hostPid += 1;
       this.createProcess('BurstHost', hostPid, 5, { mainScriptFunc: 'host_idle_loop' });
     }
@@ -2815,8 +2820,9 @@ export class Kernel {
     metrics.freeCount = this.freeEventCount;
     // 构造每个 CPU 核的槽位展示信息：找出当前 cpuId 等于该核号且处于 RUNNING 的 KSE；无占用显示 IDLE，有占用按世界直驱与否显示 WORLD 或 `${model}#${kseId}`。
     const cpuSlots: Array<{ cpuId: number; kseId: number | null; label: string }> = [];
+    const liveKses = this.threads.liveKses();
     for (let cpuId = 0; cpuId < this.cfg.cpuCount; cpuId += 1) {
-      const kse = this.threads.allKses().find((k) => k.cpuId === cpuId && k.state === 'RUNNING');
+      const kse = liveKses.find((k) => k.cpuId === cpuId && k.state === 'RUNNING');
       cpuSlots.push({
         cpuId,
         kseId: kse ? kse.kseId : null,
