@@ -10,7 +10,8 @@ import {
   COMPARE_SCENARIO_IDS, SCENARIO_COMPARE_RULES, STANDARD_COMPARE_PRESETS,
   checkPairComparability, resolveCompareSelection,
 } from '../../src/ui/compare_presets';
-import { partitionView3Policies, policyOptionsHtml } from '../../src/ui/view3';
+import { buildCompareConclusion, partitionView3Policies, policyOptionsHtml } from '../../src/ui/view3';
+import type { MetricsSnapshot } from '../../../01_组长_架构与内核/src/core/types';
 
 describe('视图三左右对比策略严格分列与可比性仲裁', () => {
   test('普通对照侧与自研新算法侧严格互斥、零漏项且不含先知参考', () => {
@@ -140,5 +141,110 @@ describe('视图三左右对比策略严格分列与可比性仲裁', () => {
       expect(SCENARIO_COMPARE_RULES[p.scenarioId].allowedBaselines).toContain(p.baselinePolicy);
       expect(SCENARIO_COMPARE_RULES[p.scenarioId].allowedOurs).toContain(p.oursPolicy);
     }
+  });
+
+  test('实时对比结论生成：根据指标优劣客观判定胜出方与成本权衡', () => {
+    const baseMetrics: MetricsSnapshot = {
+      durationTicks: 20000,
+      freePoolFrames: 1500,
+      avgFreePoolPermille: 400,
+      poolEmptyTimePermille: 0,
+      admissionRatePermille: 1000,
+      oomRejectCount: 0,
+      initialStarveCount: 0,
+      initialStarveSmall: 0,
+      initialStarveBig: 0,
+      oomRejectSmall: 0,
+      oomRejectBig: 0,
+      completedTaskCount: 1000,
+      blocksFreedCount: 5000,
+      meanStrandedBytes: 180000,
+      strandedByteTicksPerFreedBlock: 2000,
+      phaseFlipLag1Ticks: -1,
+      phaseFlipLag2Ticks: -1,
+      phaseFlipLagMeanTicks: -1,
+      strandedWastePermille: 10,
+      retainedPagePermille: 180,
+      sizeRoundingWasteBytes: 0,
+      slabPagesRecycled: 2500,
+      pageRecycleCount: 4000,
+      movedSlots: 0,
+      compactCpuTicksSpent: 0,
+      contextSwitchCount: 8000,
+      ultSwitchCount: 0,
+      kernelDebtTicksTotal: 0,
+      carrierBlockCascadeTicks: 0,
+      crossThreadFreeCount: 0,
+      interruptCount: 0,
+      deadlineMissCount: 0,
+      abnormalLockExitCount: 0,
+      invalidFreeCount: 0,
+      invalidLockOpCount: 0,
+      kernelStackPagesUsed: 200,
+      kernelSharedPageCount: 0,
+      busyFreeCount: 0,
+      stackPagesInInfrastructurePool: 200,
+      spawnStarveRetryTicks: 0,
+      spawnPendingAtEnd: 0,
+    };
+
+    const pending = buildCompareConclusion({
+      scenarioId: 'S2',
+      tick: 0,
+      durationTicks: 20000,
+      leftName: 'G1 FF',
+      rightName: 'G4 本方案',
+      leftMetrics: baseMetrics,
+      rightMetrics: baseMetrics,
+    });
+    expect(pending.verdict).toBe('pending');
+
+    const spaceTradeOff = buildCompareConclusion({
+      scenarioId: 'S2',
+      tick: 20000,
+      durationTicks: 20000,
+      leftName: 'G1 FF',
+      rightName: 'G4 本方案',
+      leftMetrics: baseMetrics,
+      rightMetrics: {
+        ...baseMetrics,
+        meanStrandedBytes: 135000,
+        retainedPagePermille: 105,
+        slabPagesRecycled: 4100,
+        movedSlots: 420,
+        compactCpuTicksSpent: 840,
+      },
+    });
+    expect(spaceTradeOff.verdict).toBe('mixed');
+    expect(spaceTradeOff.badgeText).toContain('空间↑ 时间↓');
+
+    const bothBetter = buildCompareConclusion({
+      scenarioId: 'S2',
+      tick: 20000,
+      durationTicks: 20000,
+      leftName: 'G1 FF',
+      rightName: 'G4 本方案',
+      leftMetrics: {
+        ...baseMetrics,
+        initialStarveCount: 25,
+      },
+      rightMetrics: {
+        ...baseMetrics,
+        initialStarveCount: 0,
+        meanStrandedBytes: 135000,
+        strandedByteTicksPerFreedBlock: 1400,
+        retainedPagePermille: 105,
+        slabPagesRecycled: 4100,
+        movedSlots: 120,
+        compactCpuTicksSpent: 240,
+      },
+    });
+    expect(bothBetter.verdict).toBe('right');
+    expect(bothBetter.badgeText).toContain('时空效率双提升');
+    expect(bothBetter.summaryText).toContain('空间效率与时间效率双提升');
+    expect(bothBetter.dimensions.length).toBe(6);
+    expect(bothBetter.scoreSummary).toContain('6 大维度（20 项指标）');
+    expect(bothBetter.dimensions.join('\n')).toContain('阻断长短寿混放卡死');
+    expect(bothBetter.dimensions.join('\n')).toContain('调度切换开销');
   });
 });

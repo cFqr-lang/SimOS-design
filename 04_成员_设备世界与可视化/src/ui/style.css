@@ -1157,6 +1157,86 @@ table.data-table {
   gap: 7px;
 }
 
+.v3-conclusion-card {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 5px 10px;
+  border-left: 3px solid #94A3B8;
+  background: #F8FAFC;
+}
+.v3-conclusion-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-width: 0;
+}
+.v3-conclusion-score {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: #475569;
+  background: #FFFFFF;
+  border: 1px solid #CBD5E1;
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+.v3-conclusion-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #0F172A;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.v3-conclusion-card[data-expanded="true"] .v3-conclusion-text {
+  white-space: normal;
+}
+.v3-conclusion-toggle {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+.v3-conclusion-dims {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px 12px;
+  padding-top: 4px;
+  border-top: 1px dashed #CBD5E1;
+}
+.v3-conclusion-dim-item {
+  font-size: 11px;
+  line-height: 1.38;
+  color: #334155;
+}
+.v3-conclusion-card[data-verdict="right"] { border-left-color: #0284C7; background: #F0F9FF; }
+.v3-conclusion-card[data-verdict="left"] { border-left-color: #D97706; background: #FFFBEB; }
+.v3-conclusion-card[data-verdict="mixed"] { border-left-color: #7C3AED; background: #F5F3FF; }
+.v3-conclusion-badge {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #334155;
+  background: #E2E8F0;
+  white-space: nowrap;
+}
+.v3-conclusion-card[data-verdict="right"] .v3-conclusion-badge { color: #0369A1; background: #E0F2FE; }
+.v3-conclusion-card[data-verdict="left"] .v3-conclusion-badge { color: #B45309; background: #FEF3C7; }
+.v3-conclusion-card[data-verdict="mixed"] .v3-conclusion-badge { color: #6D28D9; background: #EDE9FE; }
+.v3-conclusion-text {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #0F172A;
+}
+
 .v3-matrix-card {
   display: grid;
   grid-template-columns: 168px 1fr;

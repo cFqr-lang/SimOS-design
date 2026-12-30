@@ -192,7 +192,7 @@ export const VIEW2_HTML = `
           <tbody>
             ${MODELS.map((m) => {
               const key = COST_KEYS[m];
-              const carrier = m === 'KLT' ? '1:1 KLT（16 KLT）' : m === 'ULT' ? 'M:1 ULT（16 UCB / 1 KSE）' : m === 'LWP' ? 'M:N LWP（16 UCB / 4 LWP）' : '协作 FIBER（16 Fiber / 1 KSE）';
+              const carrier = m === 'KLT' ? '1:1 KLT（16 KLT）' : m === 'ULT' ? 'M:1 ULT（16 UCB / 1 KSE）' : m === 'LWP' ? 'M:N LWP（16 UCB / N=4 固定基准）' : '协作 FIBER（16 Fiber / 1 KSE）';
               return `<tr id="cost-row-${key}" data-cost-model="${m}">
                 <td id="cost-${key}-carrier">${carrier}</td>
                 <td id="cost-${key}-ks" class="mono">—</td>
@@ -204,6 +204,9 @@ export const VIEW2_HTML = `
             }).join('')}
           </tbody>
         </table>
+        <p class="card-footnote" style="padding:6px 8px">
+          注：成本表四行均为独立的 16 执行流、400 tick 固定夹具实测（LWP 按 N=4 基准），与上方小人数实时实验室的瞬时读数口径不同。
+        </p>
       </div>
 
       <div id="v2-pane-workload" class="table-wrap" hidden>
@@ -254,6 +257,7 @@ export const VIEW2_HTML = `
             <button id="btn-lab-advance-600" type="button">推进 600 tick 看累计</button>
             <button id="btn-lab-resample" data-testid="btn-lab-resample" class="primary">重算全模型对比</button>
           </div>
+          <p id="v2-step-feedback" class="muted" style="font-size:11.5px;margin:6px 0 0"></p>
         </div>
         <p class="card-footnote" style="padding:8px 0 0">
           连带停滞按“宿主因某 UCB 内核阻塞而 BLOCKED，同载体其它 READY UCB 无法被调度”实时判定；理论栈片基准：KLT 64/32（96）、ULT 4/32（36）、LWP N=4 16/32（48）、FIBER 4/0（4）。
@@ -324,6 +328,7 @@ export class LabView {
   private workloadKernel: Kernel | null = null;
   private labModel: LabModel = 'KLT';
   private labN = 2;
+  private modalDraftN: number | null = null;
   private labRunning = false;
   private labTickDebt = 0;
   private frameNo = 0;
@@ -388,19 +393,22 @@ export class LabView {
         this.drawGraph();
       }
     });
-    // 切换 LWP 静态载体数 N 下拉框：仅接受 1/2/4/8，保存新 N 后重建当前模型夹具并恢复运行
+    // 弹窗内 LWP 静态载体数 N 下拉框：仅记录草稿，点“完成”后生效、点“×”取消回滚
     mustEl<HTMLSelectElement>('lab-n-select').addEventListener('change', (e) => {
       const n = Number((e.currentTarget as HTMLSelectElement).value);
       if ([1, 2, 4, 8].includes(n)) {
-        this.labN = n;
-        this.setupLabFixture(this.labModel, n);
-        this.labRunning = true;
-        this.updateLabRunButton();
-        this.renderLabMetrics();
-        this.updateCostTable();
-        this.drawGraph();
+        this.modalDraftN = n;
       }
     });
+
+    const updateStepFeedback = (): void => {
+      const stats = this.collectLabStats();
+      const snap = this.labKernel.getMetricsSnapshot();
+      setText(
+        mustEl('v2-step-feedback'),
+        `当前 lab tick = ${this.labKernel.tick}，累计连带阻塞 = ${snap.carrierBlockCascadeTicks} tick，BLOCKED KSE = ${stats.blockedKse}`,
+      );
+    };
 
     // 点击“让其中一个线程发起磁盘 I/O 阻塞”：触发单发起者 I/O 注入与代表帧预跑
     mustEl<HTMLButtonElement>('btn-lab-io-block').addEventListener('click', () => this.triggerIoBlock());
@@ -409,7 +417,7 @@ export class LabView {
       this.labRunning = !this.labRunning;
       this.updateLabRunButton();
     });
-    // 点击“单步 20 tick”：先暂停自动推进，精确步进 20 tick 后立刻刷新指标、成本表与三层图
+    // 点击“单步 20 tick”：先暂停自动推进，精确步进 20 tick 后立刻刷新指标、成本表、三层图与弹窗内反馈
     mustEl<HTMLButtonElement>('btn-lab-step').addEventListener('click', () => {
       this.labRunning = false;
       this.updateLabRunButton();
@@ -417,13 +425,15 @@ export class LabView {
       this.renderLabMetrics();
       this.updateCostTable();
       this.drawGraph();
+      updateStepFeedback();
     });
-    // 点击“推进 600 tick 看累计”：不改变运行开关直接推进 600 tick，刷新面板并弹出累计连带阻塞提示
+    // 点击“推进 600 tick 看累计”：不改变运行开关直接推进 600 tick，刷新面板并同步弹窗内反馈与 Toast
     mustEl<HTMLButtonElement>('btn-lab-advance-600').addEventListener('click', () => {
       this.labKernel.step(600);
       this.renderLabMetrics();
       this.updateCostTable();
       this.drawGraph();
+      updateStepFeedback();
       showGlobalToast(`实验室已推进至 tick=${this.labKernel.tick}，累计连带阻塞 ${this.labKernel.getMetricsSnapshot().carrierBlockCascadeTicks} tick`, 'info');
     });
     // 点击“重置实验室”：按当前模型与 N 重建干净夹具、恢复自动运行并弹出复位提示
@@ -436,26 +446,48 @@ export class LabView {
       this.drawGraph();
       showGlobalToast('实验室已重置为干净夹具（所有兄弟流运行普通计算脚本）', 'info');
     });
-    // 点击工具栏“重新采样”：强制重算四模型成本缓存，同时重新执行七类负载画像采样
+    // 弹窗内：仅重算四模型 16 流成本对比表（不顺带触发耗时的七类负载画像重采样），完成后弹出提示
     mustEl<HTMLButtonElement>('btn-lab-resample').addEventListener('click', () => {
-      void this.ensureCostCache(true);
-      void this.sampleWorkloads();
+      void this.ensureCostCache(true).then(() => {
+        showGlobalToast('四模型成本对比已按统一口径（16 流 400 tick）重算完成', 'success');
+      });
     });
     // 点击负载矩阵右上角“重新采样”：只重新采样七类真实负载画像，不改动上方实验室内核
     mustEl<HTMLButtonElement>('btn-workload-resample').addEventListener('click', () => {
       void this.sampleWorkloads();
     });
 
-    // 视图二设置与步进弹窗开关
+    // 视图二设置与步进弹窗开关（对齐草稿式弹窗：点“×”/遮罩/Esc 回滚 N，点“完成”才应用并保留原运行状态）
     const v2Modal = mustEl('v2-settings-modal');
-    mustEl('btn-open-v2-settings').addEventListener('click', () => { v2Modal.hidden = false; });
-    mustEl('btn-close-v2-settings').addEventListener('click', () => { v2Modal.hidden = true; });
-    mustEl('btn-done-v2-settings').addEventListener('click', () => { v2Modal.hidden = true; });
+    const cancelV2Modal = (): void => {
+      mustEl<HTMLSelectElement>('lab-n-select').value = String(this.labN);
+      this.modalDraftN = null;
+      v2Modal.hidden = true;
+    };
+    mustEl('btn-open-v2-settings').addEventListener('click', () => {
+      this.modalDraftN = this.labN;
+      mustEl<HTMLSelectElement>('lab-n-select').value = String(this.labN);
+      updateStepFeedback();
+      v2Modal.hidden = false;
+    });
+    mustEl('btn-close-v2-settings').addEventListener('click', cancelV2Modal);
+    mustEl('btn-done-v2-settings').addEventListener('click', () => {
+      const draftN = this.modalDraftN;
+      this.modalDraftN = null;
+      if (draftN !== null && draftN !== this.labN) {
+        this.labN = draftN;
+        this.setupLabFixture(this.labModel, draftN);
+        this.renderLabMetrics();
+        this.updateCostTable();
+        this.drawGraph();
+      }
+      v2Modal.hidden = true;
+    });
     v2Modal.addEventListener('click', (event) => {
-      if (event.target === v2Modal) v2Modal.hidden = true;
+      if (event.target === v2Modal) cancelV2Modal();
     });
     window.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !v2Modal.hidden) v2Modal.hidden = true;
+      if (event.key === 'Escape' && !v2Modal.hidden) cancelV2Modal();
     });
 
     // 底部双表格标签切换：16 流成本对比表 vs 全形态负载画像矩阵
@@ -691,19 +723,11 @@ export class LabView {
       row.dataset.ksPages = String(base.ksPages);
       row.dataset.usPages = String(base.usPages);
       row.classList.toggle('row-current', m === this.labModel);
-      // 当前选中模型所在行高亮显示，切换/连带列直接读取上方实时实验室快照并标记来源为 live-lab
-      if (m === this.labModel) {
-        const live = this.labKernel.getMetricsSnapshot();
-        setText(mustEl(`cost-${key}-switch`), `${live.contextSwitchCount} vs ${live.ultSwitchCount}`);
-        setText(mustEl(`cost-${key}-cascade`), String(live.carrierBlockCascadeTicks));
-        row.dataset.source = 'live-lab';
-      } else {
-        // 非当前行使用固定 16 流实验缓存，尚未算完时显示占位提示并标记来源状态
-        const cached = this.costCache[m];
-        setText(mustEl(`cost-${key}-switch`), cached ? `${cached.ksw} vs ${cached.usw}` : '采样中…');
-        setText(mustEl(`cost-${key}-cascade`), cached ? String(cached.cascade) : '—');
-        row.dataset.source = cached ? 'fixture-400t' : 'loading';
-      }
+      // 四行统一读取固定 16 流 400 tick 实验缓存，保证同口径横向可比与重算刷新一致
+      const cached = this.costCache[m];
+      setText(mustEl(`cost-${key}-switch`), cached ? `${cached.ksw} vs ${cached.usw}` : '采样中…');
+      setText(mustEl(`cost-${key}-cascade`), cached ? String(cached.cascade) : '—');
+      row.dataset.source = cached ? 'fixture-400t' : 'loading';
     }
   }
 
@@ -753,7 +777,9 @@ export class LabView {
       if (this.labModel === 'KLT') return '仅发起者 KSE 阻塞，3 个兄弟 KLT 继续并行';
       if (this.labModel === 'ULT') return '宿主 KSE 被连带挂起，同组 UCB 全部连带停滞（M:1 内核级连带）';
       if (this.labModel === 'LWP') return `仅该 LWP 上的 UCB 连带停滞，其它 LWP 上 UCB 继续流动（N=${this.labN}）`;
-      return 'Fiber 以用户态协作切换为主：主动 YIELD 不陷入内核，在宿主可运行时由用户态调度循环切换其余 Fiber。';
+      return this.ioTriggered
+        ? 'Fiber 共享单宿主，磁盘 I/O 阻塞同样连带卡住全部兄弟 Fiber；因依赖主动 YIELD、切换不积极，连带停滞时间更长。'
+        : 'Fiber 共享单宿主、靠主动 YIELD 协作切换';
     })();
     // 未触发 I/O 时在结论末尾追加操作引导；随后写入判语详情与右上角图注（模型、N 与节点规模）
     setText(mustEl('lab-verdict-main'), this.ioTriggered ? mainText : `${mainText}（点击上方按钮注入单发起者磁盘 I/O 验证）`);
