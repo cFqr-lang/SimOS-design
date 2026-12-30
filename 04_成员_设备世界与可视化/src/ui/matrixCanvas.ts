@@ -91,7 +91,9 @@ export function pfnAtCanvasPoint(
   return pfn >= 0 && pfn < totalFrames ? pfn : -1;
 }
 
-// 准备正方形高分屏画布：同步底层像素缓冲与 CSS 尺寸，并设置 DPR 缩放变换。
+// 准备正方形高分屏画布：同步底层像素缓冲并设置 DPR 缩放变换。
+// 注意：传入 cssSizeHint 时 CSS 尺寸由外部（resizeMatrixCanvas）统一管理，此处绝不回写 style.width/height，
+// 避免在非整数系统缩放（如 125%/150%/165%）下与 ResizeObserver 形成两个写者互相覆盖导致矩阵持续缩小。
 export function prepareSquareCanvas(
   canvas: HTMLCanvasElement,
   cssSizeHint?: number,
@@ -101,12 +103,16 @@ export function prepareSquareCanvas(
   // 优先采用外部传入的边长提示，其次取实际布局宽度，最小不小于 80px。
   const sizeCss = Math.max(80, Math.floor(cssSizeHint ?? (rect.width || canvas.clientWidth || 480)));
   const backing = Math.round(sizeCss * dpr);
-  // 仅尺寸变化时重设 width/height/style，避免无意义的画布清空。
+  // 仅尺寸变化时重设底层像素缓冲，避免无意义的画布清空。
   if (canvas.width !== backing || canvas.height !== backing) {
     canvas.width = backing;
     canvas.height = backing;
-    canvas.style.width = `${sizeCss}px`;
-    canvas.style.height = `${sizeCss}px`;
+  }
+  // 仅在未传 cssSizeHint（独立兜底调用）时才回写 CSS 尺寸。
+  if (cssSizeHint === undefined) {
+    const cssSize = `${sizeCss}px`;
+    if (canvas.style.width !== cssSize) canvas.style.width = cssSize;
+    if (canvas.style.height !== cssSize) canvas.style.height = cssSize;
   }
   const ctx = get2dContext(canvas);
   // 设定纯 DPR 缩放矩阵，后续坐标全部按 CSS 像素解释。

@@ -498,7 +498,37 @@ h1, h2, h3, p { margin: 0; }
   border-bottom: 1px solid #E2E8F0;
 }
 .side-toolbar input { flex: 1; min-width: 0; }
-.side-toolbar button { padding: 4px 8px; }
+.side-toolbar button { padding: 4px 8px; white-space: nowrap; }
+.proc-add-thread-btn {
+  margin-left: auto;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  line-height: 16px;
+  border-radius: 5px;
+}
+.proc-del-btn {
+  padding: 1px 5px;
+  font-size: 11px;
+  line-height: 16px;
+  border-radius: 5px;
+  color: #64748B;
+}
+.proc-del-btn:hover, .thread-del-btn:hover {
+  color: #DC2626;
+  background: #FEE2E2;
+  border-color: #FCA5A5;
+}
+.thread-del-btn {
+  margin-left: auto;
+  padding: 0 5px;
+  font-size: 12px;
+  line-height: 16px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #94A3B8;
+  cursor: pointer;
+}
 
 .process-tree {
   flex: 1;
@@ -663,6 +693,7 @@ h1, h2, h3, p { margin: 0; }
 
 #memory-matrix {
   display: block;
+  flex-shrink: 0;
   border-radius: 6px;
   cursor: crosshair;
   user-select: none;
@@ -1469,6 +1500,35 @@ table.data-table {
   border-color: #86EFAC;
   color: #047857;
   font-weight: 600;
+}
+
+.quick-scenario-select {
+  max-width: 220px;
+  font-size: 12px;
+  padding: 4px 8px;
+}
+
+.modal-scenario-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid #BAE6FD;
+  background: #F0F9FF;
+}
+.modal-scenario-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.modal-scenario-info select {
+  max-width: 260px;
+  font-size: 12px;
 }
 
 @media (max-width: 1320px) {

@@ -203,11 +203,17 @@ export function policyOptionsHtml(role: CompareSideRole, scenarioId?: CompareSce
   );
 }
 
-// 生成标准固化对比方案下拉框 HTML（toolbar 简短版 / modal 完整版）
+// 生成标准固化对比方案下拉框 HTML（toolbar 简短版 / modal 完整版），统一附带官方场景全称消除简称歧义
 function comparePresetOptionsHtml(detailed = false): string {
-  const items = STANDARD_COMPARE_PRESETS.map(
-    (p) => `<option value="${p.id}" title="${p.rationale}">${detailed ? p.label : p.shortLabel}</option>`,
-  ).join('');
+  const items = STANDARD_COMPARE_PRESETS.map((p, idx) => {
+    const fullScenario = scenarioLabel(p.scenarioId);
+    const shortScenarioRest = fullScenario.replace(/^S\d+\s+/, '');
+    const theme = p.shortLabel.replace(/^固有\s*\d+[：:]\s*S\d+\s*/, '');
+    const text = detailed
+      ? `固有方案 ${idx + 1} · ${fullScenario}（${p.baselinePolicy} vs ${p.oursPolicy} · ${theme}）`
+      : `${p.shortLabel}（${shortScenarioRest}）`;
+    return `<option value="${p.id}" title="${fullScenario}：${p.rationale}">${text}</option>`;
+  }).join('');
   return `${items}<option value="custom">${detailed ? '自主微调（按当前场景可比性校验）' : '自主微调…'}</option>`;
 }
 
@@ -227,7 +233,7 @@ export const VIEW3_HTML = `
     <button id="btn-open-v3-settings" type="button" class="primary">⚙ 自主微调</button>
     <button id="btn-swap" data-testid="btn-swap">⇄ 互换</button>
     <span class="toolbar-sep"></span>
-    <button id="btn-v3-run" data-testid="btn-v3-run">⏸ 暂停</button>
+    <button id="btn-v3-run" data-testid="btn-v3-run">▶ 开始对比</button>
     <button id="btn-v3-step" data-testid="btn-v3-step">⏭ 单步 100</button>
     <button id="btn-v3-speed" type="button" title="切换自动对比推进速度（1x / 3x / 10x）">⚡ 1x</button>
     <button id="btn-export-csv" data-testid="btn-export-csv" class="primary">导出 CSV</button>
@@ -377,8 +383,8 @@ export class CompareView {
   private scenarioId: ScenarioId = 'S2';
   private seed = 42;
   private durationTicks = DURATION_TICKS;
-  // 自动对比运行开关、推进倍率（1x/3x/10x）与帧步进时间欠账累加器（单位：折算后的 tick）
-  private v3Running = true;
+  // 自动对比运行开关（默认暂停，等待点击“▶ 开始对比”后再推进）、推进倍率（1x/3x/10x）与帧步进时间欠账累加器
+  private v3Running = false;
   private speedMultiplier: 1 | 3 | 10 = 1;
   private tickDebt = 0;
   // 历史时间序列采样数组与上次采样所在 tick（初始取极小负数保证 t=0 采样必被记录）
@@ -400,6 +406,18 @@ export class CompareView {
   private sidesSwapped = false;
   // 最近一次有效/激活的标准固化方案（当用户自主微调挑出无可比性组合时，按该标准或目标场景固有方案回退）
   private activePresetId: StandardComparePresetId = 'exp_h1_interleave';
+  // 已生效的对比参数快照：用于弹窗“×/遮罩/Esc”取消回滚，以及“完成”判断是否需要重跑重载
+  private committedSettings: {
+    scenarioId: CompareScenarioId;
+    baselinePolicy: PolicyGroupId;
+    oursPolicy: PolicyGroupId;
+    seed: number;
+    durationTicks: number;
+    sidesSwapped: boolean;
+    presetValue: ComparePresetSelectValue;
+    activePresetId: StandardComparePresetId;
+  } | null = null;
+  private modalDraftDirty = false;
 
   constructor(readonly root: HTMLElement) {
     // 注入模板并按默认固有方案 1（S2：G1_FF vs G4_OURS）完成首帧装载
@@ -411,13 +429,15 @@ export class CompareView {
     this.reloadCompare(true);
   }
 
-  // 按当前场景可比性规则刷新左右下拉框选项集合，并同步标签文本与预设下拉高亮状态
+  // 按当前场景可比性规则刷新左右下拉框选项集合，并同步标签文本与预设下拉高亮状态；
+  // modalOnly=true 时仅更新弹窗内控件与预演提示，不改工具栏状态。
   private syncDropdownsForScenario(
     scenarioId: CompareScenarioId,
     baselinePolicy: PolicyGroupId,
     oursPolicy: PolicyGroupId,
     presetValue: ComparePresetSelectValue,
     noteOverride?: { state: 'info' | 'warning'; text: string },
+    modalOnly = false,
   ): void {
     const l = mustEl<HTMLSelectElement>('view3-left-policy');
     const r = mustEl<HTMLSelectElement>('view3-right-policy');
@@ -430,12 +450,76 @@ export class CompareView {
     l.value = this.sidesSwapped ? oursPolicy : baselinePolicy;
     r.value = this.sidesSwapped ? baselinePolicy : oursPolicy;
     mustEl<HTMLSelectElement>('view3-scenario').value = scenarioId;
-    mustEl<HTMLSelectElement>('view3-compare-preset').value = presetValue;
     mustEl<HTMLSelectElement>('view3-modal-preset').value = presetValue;
-    if (presetValue !== 'custom') this.activePresetId = presetValue;
+    if (!modalOnly) {
+      mustEl<HTMLSelectElement>('view3-compare-preset').value = presetValue;
+      if (presetValue !== 'custom') this.activePresetId = presetValue;
+    }
     const ruleNote = mustEl('v3-rule-note');
     ruleNote.dataset.state = noteOverride?.state ?? 'info';
     setText(ruleNote, noteOverride?.text ?? SCENARIO_COMPARE_RULES[scenarioId].ruleNotice);
+  }
+
+  // 弹窗草稿预演：只用 resolveCompareSelection 计算可比性并刷新弹窗内选项与 #v3-rule-note，不重载后台双内核
+  private previewModalDraft(): void {
+    this.modalDraftDirty = true;
+    const rawLeft = (mustEl<HTMLSelectElement>('view3-left-policy').value || (this.sidesSwapped ? 'G4_OURS' : 'G1_FF')) as PolicyGroupId;
+    const rawRight = (mustEl<HTMLSelectElement>('view3-right-policy').value || (this.sidesSwapped ? 'G1_FF' : 'G4_OURS')) as PolicyGroupId;
+    const baselineCandidate = this.sidesSwapped ? rawRight : rawLeft;
+    const oursCandidate = this.sidesSwapped ? rawLeft : rawRight;
+    const rawScenario = mustEl<HTMLSelectElement>('view3-scenario').value || 'S2';
+    const durRaw = Number.parseInt(mustEl<HTMLInputElement>('view3-duration').value, 10);
+
+    const resolved = resolveCompareSelection({
+      scenarioId: rawScenario,
+      baselinePolicy: baselineCandidate,
+      oursPolicy: oursCandidate,
+      durationTicks: Number.isFinite(durRaw) ? durRaw : DURATION_TICKS,
+      fallbackPresetId: this.activePresetId,
+    });
+
+    if (resolved.usedFallback) {
+      this.sidesSwapped = false;
+    }
+    const preset = getStandardComparePreset(resolved.presetValue as StandardComparePresetId);
+    const noteOverride = resolved.usedFallback
+      ? {
+          state: 'warning' as const,
+          text: `预览拦截：${resolved.fallbackReason ?? ''}；点击“加载并复位”或“完成”将自动按「${preset.shortLabel}」（${resolved.baselinePolicy} vs ${resolved.oursPolicy}）运行。`,
+        }
+      : {
+          state: 'info' as const,
+          text: `预览：可比，点击“加载并复位”或“完成”将按 ${resolved.scenarioId} · ${resolved.baselinePolicy} vs ${resolved.oursPolicy}（${resolved.durationTicks}t）运行。`,
+        };
+    this.syncDropdownsForScenario(
+      resolved.scenarioId,
+      resolved.baselinePolicy,
+      resolved.oursPolicy,
+      resolved.presetValue,
+      noteOverride,
+      true,
+    );
+  }
+
+  // 取消弹窗编辑：丢弃草稿并把控件恢复为当前已生效运行的参数快照
+  private restoreCommittedSettingsToModal(): void {
+    const snap = this.committedSettings;
+    if (!snap) return;
+    this.sidesSwapped = snap.sidesSwapped;
+    this.activePresetId = snap.activePresetId;
+    mustEl<HTMLInputElement>('view3-seed').value = String(snap.seed);
+    mustEl<HTMLInputElement>('view3-duration').value = String(snap.durationTicks);
+    const durPresetEl = mustEl<HTMLSelectElement>('view3-duration-preset');
+    durPresetEl.value = Array.from(durPresetEl.options).some((o) => o.value === String(snap.durationTicks))
+      ? String(snap.durationTicks)
+      : 'custom';
+    this.syncDropdownsForScenario(
+      snap.scenarioId,
+      snap.baselinePolicy,
+      snap.oursPolicy,
+      snap.presetValue,
+    );
+    this.modalDraftDirty = false;
   }
 
   // 一键应用选中的标准固化对比方案（重置互换态并加载固化推荐场景/策略组合）
@@ -472,37 +556,56 @@ export class CompareView {
   }
 
   private bindEvents(): void {
-    // 一键选择固有标准方案（工具栏与弹窗两个选择器保持联动，点选“自主微调”打开设置弹窗）
+    // 工具栏一键固有方案下拉：保持即选即生效；点选“自主微调”时打开设置弹窗
     const toolbarPreset = mustEl<HTMLSelectElement>('view3-compare-preset');
     const modalPreset = mustEl<HTMLSelectElement>('view3-modal-preset');
-    const handlePresetSelect = (raw: string): void => {
+    const v3Modal = mustEl('v3-settings-modal');
+    toolbarPreset.addEventListener('change', () => {
+      const raw = toolbarPreset.value;
       if (raw === 'custom') {
-        mustEl('v3-settings-modal').hidden = false;
+        this.modalDraftDirty = false;
+        v3Modal.hidden = false;
         toolbarPreset.value = modalPreset.value;
         return;
       }
       this.applyStandardPreset(raw as StandardComparePresetId);
-    };
-    toolbarPreset.addEventListener('change', () => handlePresetSelect(toolbarPreset.value));
-    modalPreset.addEventListener('change', () => handlePresetSelect(modalPreset.value));
-
-    // 左策略、右策略或对比场景发生自主微调：均先过 resolveCompareSelection 判定可比性，
-    // 可比则按用户所选运行，不可比则自动回退对应固有方案并提示原因。
-    for (const id of ['view3-left-policy', 'view3-right-policy', 'view3-scenario']) {
-      mustEl<HTMLSelectElement>(id).addEventListener('change', () => this.reloadCompare());
-    }
-    // 随机种子输入框变更（失焦或回车确认）：按新种子重新生成计划并复位双实例
-    mustEl<HTMLInputElement>('view3-seed').addEventListener('change', () => {
-      this.reloadCompare();
     });
-    // 仿真总时长输入或快捷预设变更：双向同步输入框与预设下拉并重装载双实例
+
+    // 弹窗内固有方案下拉：纳入草稿预演（填入控件并提示，点“加载并复位”或“完成”后生效）
+    modalPreset.addEventListener('change', () => {
+      const raw = modalPreset.value;
+      if (raw === 'custom') {
+        this.previewModalDraft();
+        return;
+      }
+      const preset = getStandardComparePreset(raw as StandardComparePresetId);
+      this.sidesSwapped = false;
+      mustEl<HTMLInputElement>('view3-duration').value = String(preset.recommendedTicks);
+      const durPresetEl = mustEl<HTMLSelectElement>('view3-duration-preset');
+      durPresetEl.value = Array.from(durPresetEl.options).some((o) => o.value === String(preset.recommendedTicks))
+        ? String(preset.recommendedTicks)
+        : 'custom';
+      this.syncDropdownsForScenario(preset.scenarioId, preset.baselinePolicy, preset.oursPolicy, preset.id, {
+        state: 'info',
+        text: `预览：已填入「${preset.shortLabel}」（${preset.baselinePolicy} vs ${preset.oursPolicy} · ${preset.recommendedTicks}t），点击“加载并复位”或“完成”后生效。`,
+      }, true);
+      this.modalDraftDirty = true;
+    });
+
+    // 弹窗内左策略、右策略、对比场景、种子、时长变更：仅更新草稿预演提示，不触发后台双内核重跑
+    for (const id of ['view3-left-policy', 'view3-right-policy', 'view3-scenario']) {
+      mustEl<HTMLSelectElement>(id).addEventListener('change', () => this.previewModalDraft());
+    }
+    mustEl<HTMLInputElement>('view3-seed').addEventListener('change', () => {
+      this.previewModalDraft();
+    });
     const durationInput = mustEl<HTMLInputElement>('view3-duration');
     const durationPreset = mustEl<HTMLSelectElement>('view3-duration-preset');
     durationInput.addEventListener('change', () => {
       const val = Number.parseInt(durationInput.value, 10);
       const hasPreset = Array.from(durationPreset.options).some((o) => o.value === String(val));
       durationPreset.value = hasPreset ? String(val) : 'custom';
-      this.reloadCompare();
+      this.previewModalDraft();
     });
     durationPreset.addEventListener('change', () => {
       if (durationPreset.value === 'custom') {
@@ -511,7 +614,7 @@ export class CompareView {
         return;
       }
       durationInput.value = durationPreset.value;
-      this.reloadCompare();
+      this.previewModalDraft();
     });
     // 推进倍速切换按钮（1x -> 3x -> 10x 循环），方便快速观察 40,000~100,000 tick 长周期演化
     mustEl<HTMLButtonElement>('btn-v3-speed').addEventListener('click', (ev) => {
@@ -562,16 +665,30 @@ export class CompareView {
       });
     });
 
-    // 对比设置弹窗开关
-    const v3Modal = mustEl('v3-settings-modal');
-    mustEl('btn-open-v3-settings').addEventListener('click', () => { v3Modal.hidden = false; });
-    mustEl('btn-close-v3-settings').addEventListener('click', () => { v3Modal.hidden = true; });
-    mustEl('btn-done-v3-settings').addEventListener('click', () => { v3Modal.hidden = true; });
+    // 对比设置弹窗开关：
+    // - 打开时记录“未修改”初态；
+    // - 点“完成”若草稿有改动则提交重载后关闭；
+    // - 点“×”/遮罩/Esc 视为取消，恢复已生效参数快照后关闭。
+    const cancelModal = (): void => {
+      this.restoreCommittedSettingsToModal();
+      v3Modal.hidden = true;
+    };
+    mustEl('btn-open-v3-settings').addEventListener('click', () => {
+      this.modalDraftDirty = false;
+      v3Modal.hidden = false;
+    });
+    mustEl('btn-close-v3-settings').addEventListener('click', cancelModal);
+    mustEl('btn-done-v3-settings').addEventListener('click', () => {
+      if (this.modalDraftDirty) {
+        this.reloadCompare();
+      }
+      v3Modal.hidden = true;
+    });
     v3Modal.addEventListener('click', (event) => {
-      if (event.target === v3Modal) v3Modal.hidden = true;
+      if (event.target === v3Modal) cancelModal();
     });
     window.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !v3Modal.hidden) v3Modal.hidden = true;
+      if (event.key === 'Escape' && !v3Modal.hidden) cancelModal();
     });
 
     // 曲线图 vs 对比明细表 标签页切换
@@ -598,7 +715,7 @@ export class CompareView {
   // 同步运行按钮文案（运行中 / 暂停中 / 已到终点可重新运行）、active 高亮类与 data-running 属性
   private updateRunButton(): void {
     const btn = mustEl<HTMLButtonElement>('btn-v3-run');
-    setText(btn, this.v3Running ? '⏸ 暂停对比' : (this.leftKernel.tick >= this.durationTicks ? '↻ 重新运行对比' : '▶ 运行对比'));
+    setText(btn, this.v3Running ? '⏸ 暂停对比' : (this.leftKernel.tick >= this.durationTicks ? '↻ 重新运行对比' : '▶ 开始对比'));
     btn.classList.toggle('active', this.v3Running);
     btn.dataset.running = this.v3Running ? 'true' : 'false';
   }
@@ -659,6 +776,18 @@ export class CompareView {
     // 把校验后的场景与种子保存到实例字段，后续导出 CSV 配置摘要与文件名时直接使用
     this.scenarioId = scenarioId;
     this.seed = seed;
+    // 同步更新已生效参数快照，供弹窗取消回滚使用
+    this.committedSettings = {
+      scenarioId,
+      baselinePolicy: resolved.baselinePolicy,
+      oursPolicy: resolved.oursPolicy,
+      seed,
+      durationTicks: targetDuration,
+      sidesSwapped: this.sidesSwapped,
+      presetValue: resolved.presetValue,
+      activePresetId: this.activePresetId,
+    };
+    this.modalDraftDirty = false;
     // 固定 8 核、RR 调度、开启后台守护，保证左右唯一变量是策略组；对比总时长按用户设置传入 buildScenarioPlan
     const cpuCount = 8;
     const plan = buildScenarioPlan(scenarioId, seed, { durationTicks: targetDuration });
@@ -686,8 +815,8 @@ export class CompareView {
     this.leftKernel.loadScenarioPlan(plan);
     this.rightKernel.loadScenarioPlan(plan);
 
-    // 复位运行标志、步进欠账与历史样本数组，立即记录 t=0 初始样本并重建图例、刷新全部面板
-    this.v3Running = true;
+    // 复位运行标志（首次打开程序保持暂停，等待用户点击“▶ 开始对比”）、步进欠账与历史样本数组
+    this.v3Running = !initial;
     this.tickDebt = 0;
     this.samples = [];
     this.lastSampleTick = 0;
