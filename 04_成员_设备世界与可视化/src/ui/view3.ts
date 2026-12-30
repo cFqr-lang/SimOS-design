@@ -227,7 +227,7 @@ export const VIEW3_HTML = `
     <button id="btn-open-v3-settings" type="button" class="primary">⚙ 自主微调</button>
     <button id="btn-swap" data-testid="btn-swap">⇄ 互换</button>
     <span class="toolbar-sep"></span>
-    <button id="btn-v3-run" data-testid="btn-v3-run">⏸ 暂停</button>
+    <button id="btn-v3-run" data-testid="btn-v3-run">▶ 开始对比</button>
     <button id="btn-v3-step" data-testid="btn-v3-step">⏭ 单步 100</button>
     <button id="btn-v3-speed" type="button" title="切换自动对比推进速度（1x / 3x / 10x）">⚡ 1x</button>
     <button id="btn-export-csv" data-testid="btn-export-csv" class="primary">导出 CSV</button>
@@ -377,8 +377,8 @@ export class CompareView {
   private scenarioId: ScenarioId = 'S2';
   private seed = 42;
   private durationTicks = DURATION_TICKS;
-  // 自动对比运行开关、推进倍率（1x/3x/10x）与帧步进时间欠账累加器（单位：折算后的 tick）
-  private v3Running = true;
+  // 自动对比运行开关（默认暂停，等待点击“▶ 开始对比”后再推进）、推进倍率（1x/3x/10x）与帧步进时间欠账累加器
+  private v3Running = false;
   private speedMultiplier: 1 | 3 | 10 = 1;
   private tickDebt = 0;
   // 历史时间序列采样数组与上次采样所在 tick（初始取极小负数保证 t=0 采样必被记录）
@@ -598,7 +598,7 @@ export class CompareView {
   // 同步运行按钮文案（运行中 / 暂停中 / 已到终点可重新运行）、active 高亮类与 data-running 属性
   private updateRunButton(): void {
     const btn = mustEl<HTMLButtonElement>('btn-v3-run');
-    setText(btn, this.v3Running ? '⏸ 暂停对比' : (this.leftKernel.tick >= this.durationTicks ? '↻ 重新运行对比' : '▶ 运行对比'));
+    setText(btn, this.v3Running ? '⏸ 暂停对比' : (this.leftKernel.tick >= this.durationTicks ? '↻ 重新运行对比' : '▶ 开始对比'));
     btn.classList.toggle('active', this.v3Running);
     btn.dataset.running = this.v3Running ? 'true' : 'false';
   }
@@ -686,8 +686,8 @@ export class CompareView {
     this.leftKernel.loadScenarioPlan(plan);
     this.rightKernel.loadScenarioPlan(plan);
 
-    // 复位运行标志、步进欠账与历史样本数组，立即记录 t=0 初始样本并重建图例、刷新全部面板
-    this.v3Running = true;
+    // 复位运行标志（首次打开程序保持暂停，等待用户点击“▶ 开始对比”）、步进欠账与历史样本数组
+    this.v3Running = !initial;
     this.tickDebt = 0;
     this.samples = [];
     this.lastSampleTick = 0;

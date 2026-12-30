@@ -16,16 +16,22 @@ import {
   CellEffect, CompactFlow, RenderLike, ShareBarRenderer,
   drawMatrix, getMatrixGeometry, pfnAtCanvasPoint, prepareSquareCanvas,
 } from './matrixCanvas';
+import {
+  CUSTOM_SCRIPT_OPTIONS, estimateStackFrames,
+  spawnCustomThreads, spawnScenarioMatchedThreads,
+  type CustomThreadModel,
+} from './custom_thread_spawn';
 
 // 视图一精简工作台骨架：单行主控条 + 紧凑状态/份额条 + 宽松三栏工作区；
 // 二级参数配置与在线激励/快进收纳到模态弹窗中，右侧决策流与寿命推断采用标签页切换避免拥挤。
 export const VIEW1_HTML = `
   <div class="config-bar panel-thin" id="v1-config-bar">
     <span id="v1-cfg-summary" class="cfg-summary-pill mono" title="当前仿真配置">S1 · G4_OURS · K=3 · RR · 8核 · seed=42</span>
+    <select id="v1-quick-scenario" data-testid="v1-quick-scenario" class="quick-scenario-select" aria-label="切换仿真场景" title="快速切换仿真场景（切换后自动重置并加载对应进程/线程）"></select>
     <button id="btn-open-v1-settings" type="button" class="primary">⚙ 参数设置</button>
     <button id="btn-reset-load" data-testid="btn-reset-load">↻ 复位</button>
     <span class="toolbar-sep"></span>
-    <button id="btn-run-pause" data-testid="btn-run-pause" class="primary">⏸ 暂停</button>
+    <button id="btn-run-pause" data-testid="btn-run-pause" class="primary">▶ 开始</button>
     <button id="btn-step-10" data-testid="btn-step-10">⏭ 单步 10</button>
     <button id="btn-open-v1-actions" type="button">⚡ 快进与激励 <span id="v1-speed-badge" class="badge-mini">1x</span></button>
     <span id="ff-progress-track" class="ff-progress-inline" hidden>
@@ -62,6 +68,7 @@ export const VIEW1_HTML = `
       <div class="side-toolbar">
         <input id="proc-filter" data-testid="proc-filter" type="search" placeholder="过滤 PID / 程序名" aria-label="过滤进程" />
         <button id="btn-proc-expand-all" type="button" title="展开/折叠当前显示的进程">展开</button>
+        <button id="btn-open-add-thread" data-testid="btn-open-add-thread" type="button" class="primary" title="新建用户进程并添加初始线程">+ 进程</button>
       </div>
       <div id="process-tree" class="process-tree" data-testid="process-tree"></div>
     </aside>
@@ -290,6 +297,57 @@ export const VIEW1_HTML = `
       </div>
     </div>
   </div>
+
+  <!-- 视图一自定义添加线程弹窗 -->
+  <div id="add-thread-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="add-thread-title" hidden>
+    <div class="modal-card settings-modal-card">
+      <div class="modal-header">
+        <h3 id="add-thread-title">自定义添加线程</h3>
+        <button id="btn-close-add-thread" class="modal-close" type="button" aria-label="关闭添加线程弹窗">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="settings-grid">
+          <label class="settings-field">
+            <span>目标进程</span>
+            <select id="add-thread-pid" data-testid="add-thread-pid" aria-label="目标进程"></select>
+          </label>
+          <label class="settings-field" id="add-thread-proc-name-field" hidden>
+            <span>新建进程名</span>
+            <input id="add-thread-proc-name" type="text" value="CustomUserApp" placeholder="输入新进程名" aria-label="新建进程名" />
+          </label>
+          <label class="settings-field">
+            <span>线程模型</span>
+            <select id="add-thread-model" data-testid="add-thread-model" aria-label="线程模型">
+              <option value="KLT">KLT（内核级线程 · 独立调度）</option>
+              <option value="ULT">ULT（用户级线程 · 绑定载体）</option>
+              <option value="LWP">LWP（轻进程载体 KSE）</option>
+              <option value="FIBER">FIBER（纤程 · 零物理栈片）</option>
+              <option value="KTHREAD">KTHREAD（内核线程 · 仅内核栈）</option>
+            </select>
+          </label>
+          <label class="settings-field">
+            <span>添加数量（1 ~ 64）</span>
+            <input id="add-thread-count" data-testid="add-thread-count" type="number" min="1" max="64" step="1" value="2" aria-label="添加线程数量" />
+          </label>
+          <label class="settings-field" id="add-thread-carrier-field" hidden>
+            <span>绑定载体 KSE（仅 ULT/FIBER）</span>
+            <select id="add-thread-carrier" data-testid="add-thread-carrier" aria-label="绑定载体 KSE"></select>
+          </label>
+          <label class="settings-field">
+            <span>执行脚本 / 负载行为</span>
+            <select id="add-thread-script" data-testid="add-thread-script" aria-label="执行脚本">
+              ${CUSTOM_SCRIPT_OPTIONS.map((o) => `<option value="${o.func}">${o.label}</option>`).join('')}
+            </select>
+          </label>
+        </div>
+        <div id="add-thread-hint" class="settings-rule-note" style="margin-top:10px"></div>
+        <div class="modal-footer-actions">
+          <button id="btn-cancel-add-thread" type="button">取消</button>
+          <button id="btn-submit-add-thread" data-testid="btn-submit-add-thread" type="button" class="primary">确认添加</button>
+        </div>
+      </div>
+    </div>
+  </div>
 `;
 
 // 进程树中单个进程分组节点的 DOM 引用与签名缓存，用于增量复用节点避免闪烁。
@@ -298,6 +356,8 @@ interface ProcGroupRefs {
   pidText: HTMLElement;
   nameText: HTMLElement;
   stateText: HTMLElement;
+  addBtn: HTMLButtonElement;
+  delProcBtn: HTMLButtonElement;
   metaText: HTMLElement;
   body: HTMLDivElement;
   lastSig: string;
@@ -321,9 +381,9 @@ function parseK(value: string): 2 | 3 | 5 {
 
 // 视图一全景仿真工作台：持有主内核实例，协调矩阵画布、份额条、进程树与寿命推断面板。
 export class WorkbenchView {
-  // 主仿真内核与运行/倍速状态。
+  // 主仿真内核与运行/倍速状态（默认暂停，等待用户点击“▶ 开始”后再推进）。
   kernel: Kernel;
-  isRunning = true;
+  isRunning = false;
   speed = 1;
 
   // 最近一次只读快照与帧计时缓存，避免每个动画帧都全量刷新低频面板。
@@ -393,6 +453,7 @@ export class WorkbenchView {
       kConfig: 3,
       schedulerAlgorithm: 'RR',
     });
+    spawnScenarioMatchedThreads(this.kernel, 'S1', 'initial');
     // 缓存矩阵画布与外层容器引用，并绑定份额条四个 DOM 挂载点。
     this.matrixCanvas = mustEl<HTMLCanvasElement>('memory-matrix');
     this.matrixStage = mustEl('matrix-stage');
@@ -432,15 +493,20 @@ export class WorkbenchView {
   // 填充场景与策略两个静态下拉框，默认选中 S1 与 G4_OURS。
   private populateStaticSelects(): void {
     const scenarioSelect = mustEl<HTMLSelectElement>('cfg-scenario');
+    const quickScenarioSelect = mustEl<HTMLSelectElement>('v1-quick-scenario');
     for (const id of SCENARIO_IDS) {
       const rawName = getScenarioName(id);
       // 若场景名前缀重复包含 id（如 S1：...），剥离前缀避免显示成“S1 S1 ...”。
       const shortDesc = rawName.startsWith(id) ? rawName.slice(id.length).replace(/^[：:\s]+/, '') : rawName;
-      const opt = el('option', '', `${id} ${shortDesc || rawName}`);
-      opt.value = id;
-      scenarioSelect.appendChild(opt);
+      const text = `${id} ${shortDesc || rawName}`;
+      for (const sel of [scenarioSelect, quickScenarioSelect]) {
+        const opt = el('option', '', text);
+        opt.value = id;
+        sel.appendChild(opt);
+      }
     }
     scenarioSelect.value = 'S1';
+    quickScenarioSelect.value = 'S1';
 
     // 策略下拉框选项展示短标签+组号，并为教学基线与先知参考附加辨识后缀，悬浮 title 展示完整说明。
     const policySelect = mustEl<HTMLSelectElement>('cfg-policy');
@@ -512,6 +578,10 @@ export class WorkbenchView {
     };
     // 六个配置控件 change 事件：变更后按新参数重新加载场景并复位仿真时钟。
     mustEl<HTMLSelectElement>('cfg-scenario').addEventListener('change', () => onConfigChange('scenario'));
+    mustEl<HTMLSelectElement>('v1-quick-scenario').addEventListener('change', (e) => {
+      mustEl<HTMLSelectElement>('cfg-scenario').value = (e.currentTarget as HTMLSelectElement).value;
+      onConfigChange('scenario');
+    });
     mustEl<HTMLSelectElement>('cfg-policy').addEventListener('change', () => onConfigChange('policy'));
     mustEl<HTMLSelectElement>('cfg-sched').addEventListener('change', () => onConfigChange('sched'));
     mustEl<HTMLSelectElement>('cfg-cpu').addEventListener('change', () => onConfigChange('cpu'));
@@ -597,10 +667,30 @@ export class WorkbenchView {
       if (this.currentSnap) this.updateProcessTree(this.currentSnap);
     });
 
-    // 进程树事件委托：点击某进程内的“显示全部/收起”按钮时翻转 showAll 标记并清空签名强制重绘。
+    // 进程树事件委托：点击“+ 线程”弹窗，点击“×”删除线程/自定义进程，点击“显示全部/收起”翻转 showAll 标记。
     const treeHost = mustEl('process-tree');
     treeHost.addEventListener('click', (event) => {
       const target = event.target as HTMLElement | null;
+      const addBtn = target?.closest<HTMLButtonElement>('.proc-add-thread-btn');
+      if (addBtn) {
+        event.preventDefault();
+        event.stopPropagation();
+        const pid = Number(addBtn.dataset.pid);
+        this.openAddThreadModal(Number.isFinite(pid) ? pid : undefined);
+        return;
+      }
+      const delBtn = target?.closest<HTMLButtonElement>('.thread-del-btn, .proc-del-btn');
+      if (delBtn) {
+        event.preventDefault();
+        event.stopPropagation();
+        const kind = delBtn.dataset.kind as 'kse' | 'ucb' | 'proc' | undefined;
+        const id = Number(delBtn.dataset.id);
+        const pid = Number(delBtn.dataset.pid);
+        if (kind && Number.isFinite(id)) {
+          this.deleteThreadOrProcess(kind, id, Number.isFinite(pid) ? pid : undefined);
+        }
+        return;
+      }
       const btn = target?.closest<HTMLButtonElement>('.show-all-btn');
       if (!btn) return;
       const pid = Number(btn.dataset.pid);
@@ -610,6 +700,20 @@ export class WorkbenchView {
       refs.lastSig = '';
       if (this.currentSnap) this.updateProcessTree(this.currentSnap);
     });
+
+    // 自定义添加进程/线程弹窗绑定：顶部“+ 进程”默认预选新建进程，行内“+ 线程”预选该进程
+    mustEl('btn-open-add-thread').addEventListener('click', () => this.openAddThreadModal('new_process'));
+    const addModal = mustEl('add-thread-modal');
+    const closeAddModal = (): void => { addModal.hidden = true; };
+    mustEl('btn-close-add-thread').addEventListener('click', closeAddModal);
+    mustEl('btn-cancel-add-thread').addEventListener('click', closeAddModal);
+    addModal.addEventListener('click', (event) => {
+      if (event.target === addModal) closeAddModal();
+    });
+    mustEl<HTMLSelectElement>('add-thread-pid').addEventListener('change', () => this.syncAddThreadModalFields());
+    mustEl<HTMLSelectElement>('add-thread-model').addEventListener('change', () => this.syncAddThreadModalFields());
+    mustEl<HTMLInputElement>('add-thread-count').addEventListener('input', () => this.updateAddThreadHint());
+    mustEl<HTMLButtonElement>('btn-submit-add-thread').addEventListener('click', () => this.submitAddThreadForm());
 
     // 矩阵“复位视图”按钮与详情弹窗关闭途径：右上角 ×、点击遮罩空白处、按 Escape 键。
     mustEl('btn-matrix-reset-view').addEventListener('click', () => this.resetMatrixView());
@@ -622,6 +726,7 @@ export class WorkbenchView {
       if (!mustEl('page-modal').hidden) this.closePageModal();
       if (!mustEl('v1-settings-modal').hidden) mustEl('v1-settings-modal').hidden = true;
       if (!mustEl('v1-actions-modal').hidden) mustEl('v1-actions-modal').hidden = true;
+      if (!addModal.hidden) closeAddModal();
     });
 
     // “参数设置”与“快进与激励”弹窗开关及 ESC/遮罩关闭
@@ -674,6 +779,7 @@ export class WorkbenchView {
   // 刷新顶部配置摘要胶囊文案，方便弹窗关闭后一眼看清当前场景与策略
   private updateConfigSummary(): void {
     const cfg = this.readConfigValues();
+    mustEl<HTMLSelectElement>('v1-quick-scenario').value = cfg.scenarioId;
     setText(
       mustEl('v1-cfg-summary'),
       `${cfg.scenarioId} · ${cfg.policyGroup} · K=${cfg.kConfig} · ${cfg.schedulerAlgorithm} · ${cfg.cpuCount}核 · seed=${cfg.rootSeed}`,
@@ -1021,7 +1127,7 @@ export class WorkbenchView {
   // 更新运行/暂停按钮的文案、active 高亮类与 data-running 属性。
   private updateRunButton(): void {
     const btn = mustEl<HTMLButtonElement>('btn-run-pause');
-    setText(btn, this.isRunning ? '⏸ 暂停' : '▶ 运行');
+    setText(btn, this.isRunning ? '⏸ 暂停' : '▶ 开始');
     btn.classList.toggle('active', this.isRunning);
     btn.dataset.running = this.isRunning ? 'true' : 'false';
   }
@@ -1067,6 +1173,7 @@ export class WorkbenchView {
       rootSeed: cfg.rootSeed,
     });
     this.kernel.loadScenario(cfg.scenarioId, cfg.rootSeed);
+    spawnScenarioMatchedThreads(this.kernel, cfg.scenarioId, 'initial');
     this.kernel.setArrivalRateMultiplier(parseIntSafe(mustEl<HTMLInputElement>('slider-arrival-rate').value, 1000, 0));
     this.kernel.setLifeRatioPermille(parseIntSafe(mustEl<HTMLInputElement>('slider-life-ratio').value, 1000, 0));
 
@@ -1466,8 +1573,18 @@ export class WorkbenchView {
         const pidText = el('span', 'proc-pid');
         const nameText = el('span', 'proc-name');
         const stateText = el('span', 'state-pill');
+        const addBtn = el('button', 'proc-add-thread-btn', '+ 线程');
+        addBtn.type = 'button';
+        addBtn.dataset.pid = String(p.pid);
+        addBtn.title = `向 PID ${p.pid} 自定义添加线程`;
+        const delProcBtn = el('button', 'proc-del-btn', '×');
+        delProcBtn.type = 'button';
+        delProcBtn.dataset.kind = 'proc';
+        delProcBtn.dataset.id = String(p.pid);
+        delProcBtn.dataset.pid = String(p.pid);
+        delProcBtn.title = `终止并删除进程 PID ${p.pid}`;
         const metaText = el('span', 'proc-meta');
-        summary.append(pidText, nameText, stateText, metaText);
+        summary.append(pidText, nameText, stateText, addBtn, delProcBtn, metaText);
         const body = el('div', 'thread-lines');
         details.append(summary, body);
         // 默认只自动展开第 1 个非内核用户进程，保持左侧进程树清爽留白。
@@ -1477,11 +1594,14 @@ export class WorkbenchView {
         details.addEventListener('toggle', () => {
           refs!.lastSig = '';
         });
-        refs = { details, pidText, nameText, stateText, metaText, body, lastSig: '' };
+        refs = { details, pidText, nameText, stateText, addBtn, delProcBtn, metaText, body, lastSig: '' };
         this.procGroups.set(p.pid, refs);
       }
       orderedNodes.push(refs.details);
       refs.details.hidden = false;
+      refs.addBtn.hidden = p.state === 'TERMINATED';
+      // 所有非内核用户进程（含场景进程与自定义进程）均支持点击 × 整进程终止删除；内核守护进程受保护不可误删。
+      refs.delProcBtn.hidden = p.isKernelProcess || p.state === 'TERMINATED';
 
       const kses = ksesByPid.get(p.pid) ?? [];
       const ucbs = ucbsByPid.get(p.pid) ?? [];
@@ -1533,9 +1653,18 @@ export class WorkbenchView {
             : (STATE_TEXT[k.state] ?? k.state);
         row.appendChild(el('span', 'thread-detail', stText));
         if (k.kernelDebtTicks > 0) row.appendChild(el('span', 'thread-debt', `debt ${k.kernelDebtTicks}`));
+        if (k.model !== 'PROCESS_MAIN' && !k.worldDriven) {
+          const del = el('button', 'thread-del-btn', '×');
+          del.type = 'button';
+          del.dataset.kind = 'kse';
+          del.dataset.id = String(k.kseId);
+          del.dataset.pid = String(p.pid);
+          del.title = `终止并删除 KSE#${k.kseId}（${k.model}）`;
+          row.appendChild(del);
+        }
         nodes.push(row);
       };
-      // 构造精简 UCB/Fiber 行：状态圆点 + 编号 + 模型徽章 + 绑定宿主 + 可选阻塞/连带提示。
+      // 构造精简 UCB/Fiber 行：状态圆点 + 编号 + 模型徽章 + 绑定宿主 + 可选阻塞/连带提示 + 删除按钮。
       const pushUcb = (u: (typeof snap.ucbs)[number]): void => {
         const carrier = snap.kses.find((k) => k.kseId === u.boundKseId);
         // 连带判语：标记位为真，或宿主因某 UCB 进入内核阻塞而该 UCB 自身仍是 READY 且非发起者。
@@ -1549,6 +1678,13 @@ export class WorkbenchView {
           : `→KSE#${u.boundKseId} ${STATE_TEXT[u.state] ?? u.state}`;
         row.appendChild(el('span', 'thread-detail', stText));
         if (cascade) row.appendChild(el('span', 'thread-debt', '连带挂起'));
+        const del = el('button', 'thread-del-btn', '×');
+        del.type = 'button';
+        del.dataset.kind = 'ucb';
+        del.dataset.id = String(u.utid);
+        del.dataset.pid = String(p.pid);
+        del.title = `终止并删除 ${u.model}#${u.utid}`;
+        row.appendChild(del);
         nodes.push(row);
       };
 
@@ -1797,5 +1933,141 @@ export class WorkbenchView {
 
   lastShareSignature(): string {
     return this.lastShareSig;
+  }
+
+  // 打开“自定义添加进程/线程”弹窗：动态填充当前存活进程清单，顶部“+ 进程”默认预选新建，行内“+ 线程”预选对应 PID。
+  private openAddThreadModal(presetTarget?: number | 'new_process'): void {
+    const snap = this.currentSnap ?? this.kernel.snapshot();
+    const pidSelect = mustEl<HTMLSelectElement>('add-thread-pid');
+    const aliveProcs = snap.processes.filter((p) => p.state !== 'TERMINATED');
+    const procOptions = aliveProcs
+      .map((p) => `<option value="${p.pid}">PID ${p.pid} · ${p.programName}${p.isKernelProcess ? '（内核）' : ''}</option>`)
+      .join('');
+    pidSelect.innerHTML = `${procOptions}<option value="new_process">+ 新建独立用户进程并添加</option>`;
+
+    if (presetTarget === 'new_process') {
+      pidSelect.value = 'new_process';
+    } else if (typeof presetTarget === 'number' && aliveProcs.some((p) => p.pid === presetTarget)) {
+      pidSelect.value = String(presetTarget);
+    } else {
+      const firstUser = aliveProcs.find((p) => !p.isKernelProcess) ?? aliveProcs[0];
+      pidSelect.value = firstUser ? String(firstUser.pid) : 'new_process';
+    }
+
+    this.syncAddThreadModalFields();
+    mustEl('add-thread-modal').hidden = false;
+  }
+
+  // 根据选中的目标进程和线程模型，联动显示“新建进程名”与“绑定载体 KSE”控件并刷新栈片预估提示。
+  private syncAddThreadModalFields(): void {
+    const pidRaw = mustEl<HTMLSelectElement>('add-thread-pid').value;
+    const isNewProc = pidRaw === 'new_process';
+    mustEl('add-thread-proc-name-field').hidden = !isNewProc;
+
+    const model = mustEl<HTMLSelectElement>('add-thread-model').value as CustomThreadModel;
+    const needsCarrier = model === 'ULT' || model === 'FIBER';
+    const carrierField = mustEl('add-thread-carrier-field');
+    const carrierSelect = mustEl<HTMLSelectElement>('add-thread-carrier');
+
+    if (!needsCarrier || isNewProc) {
+      carrierField.hidden = true;
+      carrierSelect.innerHTML = isNewProc ? '<option value="auto">自动绑定新建进程主 KSE</option>' : '';
+    } else {
+      const pid = Number.parseInt(pidRaw, 10);
+      const snap = this.currentSnap ?? this.kernel.snapshot();
+      const kses = snap.kses.filter((k) => k.pid === pid && k.state !== 'TERMINATED');
+      carrierField.hidden = false;
+      carrierSelect.innerHTML = kses.length > 0
+        ? kses.map((k) => `<option value="${k.kseId}">KSE#${k.kseId} · ${k.model}</option>`).join('')
+        : '<option value="-1">暂无存活载体 KSE</option>';
+    }
+    this.updateAddThreadHint();
+  }
+
+  // 实时计算并展示即将创建的线程栈片开销与调度特性提示。
+  private updateAddThreadHint(): void {
+    const pidRaw = mustEl<HTMLSelectElement>('add-thread-pid').value;
+    const isNewProc = pidRaw === 'new_process';
+    const model = mustEl<HTMLSelectElement>('add-thread-model').value as CustomThreadModel;
+    const rawCount = Number.parseInt(mustEl<HTMLInputElement>('add-thread-count').value, 10);
+    const count = Number.isFinite(rawCount) ? Math.max(1, Math.min(64, rawCount)) : 1;
+    const frames = estimateStackFrames(model, count, isNewProc);
+    const hint = mustEl('add-thread-hint');
+    hint.dataset.state = 'info';
+    const targetDesc = isNewProc ? '新建用户进程' : `PID ${pidRaw}`;
+    setText(
+      hint,
+      `将向 ${targetDesc} 添加 ${count} 个 ${model} 线程；预计占用约 ${frames} 片物理栈帧（若物理片紧缺，超出部分将自动进入重试队列）。`,
+    );
+  }
+
+  // 提交“自定义添加线程”表单：调用 spawnCustomThreads 批量创建，并自动展开对应进程树节点。
+  private submitAddThreadForm(): void {
+    const pidRaw = mustEl<HTMLSelectElement>('add-thread-pid').value;
+    const isNewProc = pidRaw === 'new_process';
+    const target = isNewProc ? 'new_process' : Number.parseInt(pidRaw, 10);
+    const programName = mustEl<HTMLInputElement>('add-thread-proc-name').value;
+    const model = mustEl<HTMLSelectElement>('add-thread-model').value as CustomThreadModel;
+    const rawCount = Number.parseInt(mustEl<HTMLInputElement>('add-thread-count').value, 10);
+    const count = Number.isFinite(rawCount) ? Math.max(1, Math.min(64, rawCount)) : 1;
+    mustEl<HTMLInputElement>('add-thread-count').value = String(count);
+    const scriptFunc = mustEl<HTMLSelectElement>('add-thread-script').value;
+    const carrierRaw = Number.parseInt(mustEl<HTMLSelectElement>('add-thread-carrier').value, 10);
+    const carrierKseId = Number.isFinite(carrierRaw) && carrierRaw >= 0 ? carrierRaw : undefined;
+
+    const result = spawnCustomThreads(this.kernel, {
+      target,
+      programName,
+      model,
+      count,
+      scriptFunc,
+      carrierKseId,
+    });
+
+    if (result.error) {
+      const hint = mustEl('add-thread-hint');
+      hint.dataset.state = 'warning';
+      setText(hint, result.error);
+      return;
+    }
+
+    mustEl('add-thread-modal').hidden = true;
+    // 先清掉旧快照后刷新，随后自动展开刚添加线程的宿主进程并显示全部明细行，方便立刻核对新增线程。
+    this.refreshNow();
+    const refs = this.procGroups.get(result.targetPid);
+    if (refs) {
+      refs.details.open = true;
+      refs.details.dataset.showAll = '1';
+      refs.lastSig = '';
+      if (this.currentSnap) this.updateProcessTree(this.currentSnap);
+    }
+
+    const msg = result.queuedCount > 0
+      ? `PID ${result.targetPid} 已添加 ${result.createdCount} 个 ${result.model}，另有 ${result.queuedCount} 个因栈片紧缺进入重试队列`
+      : `已向 ${result.createdNewProcess ? '新建 ' : ''}PID ${result.targetPid} 添加 ${result.createdCount} 个 ${result.model}（${scriptFunc}）`;
+    showGlobalToast(msg, result.queuedCount > 0 ? 'warning' : 'success');
+  }
+
+  // 删除左侧树中的单个 KSE / UCB 线程或整棵自定义进程，立即回收物理栈/资源并刷新视图。
+  private deleteThreadOrProcess(kind: 'kse' | 'ucb' | 'proc', id: number, pid?: number): void {
+    if (kind === 'kse') {
+      this.kernel.terminateKse(id);
+      showGlobalToast(`已终止并删除线程 KSE#${id}`, 'info');
+    } else if (kind === 'ucb') {
+      this.kernel.terminateUcb(id);
+      showGlobalToast(`已终止并删除用户线程 UCB#${id}`, 'info');
+    } else {
+      const snap = this.kernel.snapshot();
+      const aliveKses = snap.kses.filter((k) => k.pid === id && k.state !== 'TERMINATED');
+      for (const k of aliveKses) {
+        this.kernel.terminateKse(k.kseId);
+      }
+      showGlobalToast(`已终止并移除进程 PID ${id}`, 'info');
+    }
+    if (pid !== undefined) {
+      const refs = this.procGroups.get(pid);
+      if (refs) refs.lastSig = '';
+    }
+    this.refreshNow();
   }
 }
