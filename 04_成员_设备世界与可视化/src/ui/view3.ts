@@ -101,6 +101,296 @@ function signedInt(v: number): string {
   return n > 0 ? `+${n}` : String(n);
 }
 
+export interface CompareConclusionResult {
+  verdict: 'pending' | 'right' | 'left' | 'tie' | 'mixed';
+  badgeText: string;
+  summaryText: string;
+}
+
+export interface CompareConclusionResult {
+  verdict: 'pending' | 'right' | 'left' | 'tie' | 'mixed';
+  badgeText: string;
+  scoreSummary: string;
+  summaryText: string;
+  dimensions: string[];
+}
+
+// 基于左右双实例全部 20 项 MetricsSnapshot 指标做六维度深层归因分析：
+// 覆盖 1) 空间水位与公共池韧性(1-3)、2) 准入保障与隐性饥饿积压(4-6,20)、3) 业务吞吐配对基准(7-8)、
+// 4) 全口径碎片与取整/锁定代价(9-13)、5) 页片回流与整理投入产出比(14-17)、6) 调度切换开销(18-19)。
+export function buildCompareConclusion(params: {
+  scenarioId: ScenarioId;
+  tick: number;
+  durationTicks: number;
+  leftName: string;
+  rightName: string;
+  leftIsG3?: boolean;
+  rightIsG3?: boolean;
+  leftMetrics: MetricsSnapshot;
+  rightMetrics: MetricsSnapshot;
+}): CompareConclusionResult {
+  const {
+    scenarioId, tick, durationTicks, leftName, rightName,
+    leftIsG3 = false, rightIsG3 = false, leftMetrics: l, rightMetrics: r,
+  } = params;
+  if (tick <= 0) {
+    return {
+      verdict: 'pending',
+      badgeText: '等待开始对比',
+      scoreSummary: '覆盖全部 20 项指标（6 大维度）',
+      summaryText: '尚未推进仿真：点击顶部“▶ 开始对比”或“⏭ 单步 100”后，将联立全部 20 项指标给出六维度彻底归因结论。',
+      dimensions: [],
+    };
+  }
+
+  const dimensions: string[] = [];
+  let winR = 0;
+  let winL = 0;
+  let tieDim = 0;
+  let scoreR = 0;
+  let scoreL = 0;
+
+  // 维度 1（指标 1~3）：空间水位与公共池韧性
+  const poolDiff = r.avgFreePoolPermille - l.avgFreePoolPermille;
+  const emptyDiff = r.poolEmptyTimePermille - l.poolEmptyTimePermille;
+  if (leftIsG3 !== rightIsG3) {
+    const g3Side = leftIsG3 ? `左（${leftName}）` : `右（${rightName}）`;
+    const poolSide = leftIsG3 ? `右（${rightName}）` : `左（${leftName}）`;
+    const poolVal = leftIsG3 ? r.avgFreePoolPermille : l.avgFreePoolPermille;
+    const poolEmpty = leftIsG3 ? r.poolEmptyTimePermille : l.poolEmptyTimePermille;
+    if (leftIsG3) { winR += 1; scoreR += 1; } else { winL += 1; scoreL += 1; }
+    dimensions.push(
+      `① 空间水位[1-3]：${g3Side}采用固定配额隔离，空闲锁死在各区私有池无法跨区救济；${poolSide}公共池维持 ${(poolVal / 10).toFixed(1)}% 平均水位且枯竭占比仅 ${(poolEmpty / 10).toFixed(1)}%，全局弹性明显更强`,
+    );
+  } else if (Math.abs(poolDiff) >= 15 || Math.abs(emptyDiff) >= 10) {
+    if (emptyDiff <= -10 || (Math.abs(emptyDiff) < 10 && poolDiff >= 15)) {
+      winR += 1; scoreR += 1;
+      dimensions.push(
+        `① 空间水位[1-3]：右（${rightName}）公共池余量更充裕（平均水位 ${(r.avgFreePoolPermille / 10).toFixed(1)}% vs ${(l.avgFreePoolPermille / 10).toFixed(1)}%，枯竭 ${(r.poolEmptyTimePermille / 10).toFixed(1)}% vs ${(l.poolEmptyTimePermille / 10).toFixed(1)}%），高压抗缓冲能力更强`,
+      );
+    } else {
+      winL += 1; scoreL += 1;
+      dimensions.push(
+        `① 空间水位[1-3]：左（${leftName}）平均空闲水位更高（${(l.avgFreePoolPermille / 10).toFixed(1)}% vs ${(r.avgFreePoolPermille / 10).toFixed(1)}%，枯竭 ${(l.poolEmptyTimePermille / 10).toFixed(1)}% vs ${(r.poolEmptyTimePermille / 10).toFixed(1)}%），瞬时余量 ${l.freePoolFrames} vs ${r.freePoolFrames} 片`,
+      );
+    }
+  } else {
+    tieDim += 1;
+    dimensions.push(
+      `① 空间水位[1-3]：双方公共池平均水位与枯竭占比接近（${(l.avgFreePoolPermille / 10).toFixed(1)}% vs ${(r.avgFreePoolPermille / 10).toFixed(1)}%），瞬时余量 ${l.freePoolFrames} vs ${r.freePoolFrames} 片`,
+    );
+  }
+
+  // 维度 2（指标 4~6, 20）：准入保障、隐性饥饿与派生积压
+  const admDiff = r.admissionRatePermille - l.admissionRatePermille;
+  const oomDiff = r.oomRejectCount - l.oomRejectCount;
+  const starveDiff = r.initialStarveCount - l.initialStarveCount;
+  const pendingDiff = r.spawnPendingAtEnd - l.spawnPendingAtEnd;
+  if (admDiff >= 5 || oomDiff <= -1 || starveDiff <= -10 || pendingDiff <= -1) {
+    winR += 1; scoreR += 2;
+    dimensions.push(
+      `② 准入与防饥饿[4-6,20]：右（${rightName}）承接更稳健（准入 ${(r.admissionRatePermille / 10).toFixed(1)}% vs ${(l.admissionRatePermille / 10).toFixed(1)}%，OOM ${r.oomRejectCount} vs ${l.oomRejectCount}，初始饥饿 ${r.initialStarveCount} vs ${l.initialStarveCount}，期末积压 ${r.spawnPendingAtEnd} vs ${l.spawnPendingAtEnd}），避免了局部枯竭导致的请求退回与重试阻塞`,
+    );
+  } else if (admDiff <= -5 || oomDiff >= 1 || starveDiff >= 10 || pendingDiff >= 1) {
+    winL += 1; scoreL += 2;
+    dimensions.push(
+      `② 准入与防饥饿[4-6,20]：左（${leftName}）准入与抗饥饿更优（准入 ${(l.admissionRatePermille / 10).toFixed(1)}% vs ${(r.admissionRatePermille / 10).toFixed(1)}%，OOM ${l.oomRejectCount} vs ${r.oomRejectCount}，初始饥饿 ${l.initialStarveCount} vs ${r.initialStarveCount}，期末积压 ${l.spawnPendingAtEnd} vs ${r.spawnPendingAtEnd}）`,
+    );
+  } else {
+    tieDim += 1;
+    dimensions.push(
+      `② 准入与防饥饿[4-6,20]：双方均实现 ${(r.admissionRatePermille / 10).toFixed(1)}% 准入、${r.oomRejectCount} OOM、${r.initialStarveCount} 饥饿与 ${r.spawnPendingAtEnd} 积压，承接能力未出现分歧`,
+    );
+  }
+
+  // 维度 3（指标 7~8）：业务吞吐与完成度（防止“少干活所以少碎片”的假象）
+  const freedDiff = r.blocksFreedCount - l.blocksFreedCount;
+  const taskDiff = r.completedTaskCount - l.completedTaskCount;
+  const maxFreed = Math.max(1, l.blocksFreedCount, r.blocksFreedCount);
+  if (Math.abs(freedDiff) / maxFreed >= 0.03 || Math.abs(taskDiff) >= 10) {
+    if (freedDiff > 0 || (freedDiff === 0 && taskDiff > 0)) {
+      winR += 1; scoreR += 1;
+      dimensions.push(
+        `③ 吞吐配对基准[7-8]：右方多完成 ${Math.max(0, freedDiff)} 个释放块（${r.blocksFreedCount} vs ${l.blocksFreedCount}）与 ${taskDiff >= 0 ? `+${taskDiff}` : taskDiff} 个任务，在更高实际吞吐下参与碎片对比，含金量更高`,
+      );
+    } else {
+      winL += 1; scoreL += 1;
+      dimensions.push(
+        `③ 吞吐配对基准[7-8]：左方多完成 ${Math.max(0, -freedDiff)} 个释放块（${l.blocksFreedCount} vs ${r.blocksFreedCount}）与 ${-taskDiff >= 0 ? `+${-taskDiff}` : -taskDiff} 个任务，右方存在一定吞吐折损`,
+      );
+    }
+  } else {
+    tieDim += 1;
+    dimensions.push(
+      `③ 吞吐配对基准[7-8]：双方正常释放块数（${l.blocksFreedCount} vs ${r.blocksFreedCount}）与完成任务数（${l.completedTaskCount} vs ${r.completedTaskCount}）基本一致，处于严格公平同吞吐基线`,
+    );
+  }
+
+  // 维度 4（指标 9~13）：全口径碎片、尺寸取整与单位释放块锁定代价
+  const baseStranded = Math.max(1, l.meanStrandedBytes, r.meanStrandedBytes);
+  const strandedGap = r.meanStrandedBytes - l.meanStrandedBytes;
+  const retDiff = r.retainedPagePermille - l.retainedPagePermille;
+  const unitDiff = r.strandedByteTicksPerFreedBlock - l.strandedByteTicksPerFreedBlock;
+  const roundDiff = r.sizeRoundingWasteBytes - l.sizeRoundingWasteBytes;
+  const fragScoreR = (strandedGap < 0 && Math.abs(strandedGap) / baseStranded >= 0.03 ? 2 : 0)
+    + (retDiff <= -10 ? 1 : 0)
+    + (unitDiff < 0 && Math.abs(unitDiff) / Math.max(1, l.strandedByteTicksPerFreedBlock, r.strandedByteTicksPerFreedBlock) >= 0.03 ? 1 : 0);
+  const fragScoreL = (strandedGap > 0 && Math.abs(strandedGap) / baseStranded >= 0.03 ? 2 : 0)
+    + (retDiff >= 10 ? 1 : 0)
+    + (unitDiff > 0 && Math.abs(unitDiff) / Math.max(1, l.strandedByteTicksPerFreedBlock, r.strandedByteTicksPerFreedBlock) >= 0.03 ? 1 : 0);
+
+  if (fragScoreR > fragScoreL) {
+    winR += 1; scoreR += 2;
+    const pct = ((l.meanStrandedBytes - r.meanStrandedBytes) / Math.max(1, l.meanStrandedBytes)) * 100;
+    dimensions.push(
+      `④ 抗碎片与锁定代价[9-13]：右（${rightName}）成功阻断长短寿混放卡死——平均滞留${pct > 0 ? `降低 ${pct.toFixed(1)}%` : '更优'}（${Math.round(r.meanStrandedBytes)} vs ${Math.round(l.meanStrandedBytes)} B，占比 ${(r.strandedWastePermille / 10).toFixed(1)}% vs ${(l.strandedWastePermille / 10).toFixed(1)}%），半满页 ${(r.retainedPagePermille / 10).toFixed(1)}% vs ${(l.retainedPagePermille / 10).toFixed(1)}%，单位释放块锁定代价 ${Math.round(r.strandedByteTicksPerFreedBlock)} vs ${Math.round(l.strandedByteTicksPerFreedBlock)} 字节·tick（取整浪费 ${r.sizeRoundingWasteBytes} vs ${l.sizeRoundingWasteBytes} B）`,
+    );
+  } else if (fragScoreL > fragScoreR) {
+    winL += 1; scoreL += 2;
+    const pct = ((r.meanStrandedBytes - l.meanStrandedBytes) / Math.max(1, r.meanStrandedBytes)) * 100;
+    dimensions.push(
+      `④ 抗碎片与锁定代价[9-13]：左（${leftName}）当前空间紧凑度占优（平均滞留低 ${Math.max(0, pct).toFixed(1)}%，${Math.round(l.meanStrandedBytes)} vs ${Math.round(r.meanStrandedBytes)} B，单位块代价 ${Math.round(l.strandedByteTicksPerFreedBlock)} vs ${Math.round(r.strandedByteTicksPerFreedBlock)} 字节·tick，半满页 ${(l.retainedPagePermille / 10).toFixed(1)}% vs ${(r.retainedPagePermille / 10).toFixed(1)}%，取整浪费 ${roundDiff >= 0 ? `${l.sizeRoundingWasteBytes} vs ${r.sizeRoundingWasteBytes}` : `${l.sizeRoundingWasteBytes} vs ${r.sizeRoundingWasteBytes}`} B）`,
+    );
+  } else {
+    tieDim += 1;
+    dimensions.push(
+      `④ 抗碎片与锁定代价[9-13]：双方全口径滞留浪费相近（${Math.round(l.meanStrandedBytes)} vs ${Math.round(r.meanStrandedBytes)} B，单位块代价 ${Math.round(l.strandedByteTicksPerFreedBlock)} vs ${Math.round(r.strandedByteTicksPerFreedBlock)} 字节·tick）`,
+    );
+  }
+
+  // 维度 5（指标 14~17）：页片周转回流与整理投入产出比
+  const slabDiff = r.slabPagesRecycled - l.slabPagesRecycled;
+  const pageRecDiff = r.pageRecycleCount - l.pageRecycleCount;
+  if (slabDiff > 10 || pageRecDiff > 10) {
+    winR += 1; scoreR += 1;
+    const costText = r.movedSlots > l.movedSlots + 10
+      ? `以 ${r.movedSlots} 槽搬移（${r.compactCpuTicksSpent} tick 整理 CPU）换取高频整片腾空与回流`
+      : `几乎无额外整理代价（搬移 ${r.movedSlots} vs ${l.movedSlots} 槽，CPU ${r.compactCpuTicksSpent} vs ${l.compactCpuTicksSpent} tick）`;
+    dimensions.push(
+      `⑤ 周转与整理产出比[14-17]：右方整片归还（${r.slabPagesRecycled} vs ${l.slabPagesRecycled}）与物理片回流（${r.pageRecycleCount} vs ${l.pageRecycleCount}）更活跃，${costText}`,
+    );
+  } else if (slabDiff < -10 || pageRecDiff < -10) {
+    winL += 1; scoreL += 1;
+    const costText = l.movedSlots > r.movedSlots + 10
+      ? `以 ${l.movedSlots} 槽搬移（${l.compactCpuTicksSpent} tick CPU）换取页片回收`
+      : `整理开销更低（搬移 ${l.movedSlots} vs ${r.movedSlots} 槽）`;
+    dimensions.push(
+      `⑤ 周转与整理产出比[14-17]：左方整片归还（${l.slabPagesRecycled} vs ${r.slabPagesRecycled}）与物理片回流（${l.pageRecycleCount} vs ${r.pageRecycleCount}）更高，${costText}`,
+    );
+  } else {
+    tieDim += 1;
+    dimensions.push(
+      `⑤ 周转与整理产出比[14-17]：双方 Slab 归还（${l.slabPagesRecycled} vs ${r.slabPagesRecycled}）、回流次数（${l.pageRecycleCount} vs ${r.pageRecycleCount}）及整理搬移（${l.movedSlots} vs ${r.movedSlots} 槽）接近`,
+    );
+  }
+
+  // 维度 6（指标 18~19）：调度与上下文切换开销
+  const ctxDiff = r.contextSwitchCount - l.contextSwitchCount;
+  const ultDiff = r.ultSwitchCount - l.ultSwitchCount;
+  const maxCtx = Math.max(1, l.contextSwitchCount, r.contextSwitchCount);
+  if (Math.abs(ctxDiff) / maxCtx >= 0.05) {
+    if (ctxDiff < 0) {
+      winR += 1;
+      dimensions.push(
+        `⑥ 调度切换开销[18-19]：右方内核切换更少（${r.contextSwitchCount} vs ${l.contextSwitchCount}，用户态 ${r.ultSwitchCount} vs ${l.ultSwitchCount}），减少了阻塞重调度扰动`,
+      );
+    } else {
+      winL += 1;
+      dimensions.push(
+        `⑥ 调度切换开销[18-19]：左方内核切换更少（${l.contextSwitchCount} vs ${r.contextSwitchCount}，用户态 ${l.ultSwitchCount} vs ${r.ultSwitchCount}）`,
+      );
+    }
+  } else {
+    tieDim += 1;
+    dimensions.push(
+      `⑥ 调度切换开销[18-19]：双方内核/用户态切换次数几乎一致（${l.contextSwitchCount}/${l.ultSwitchCount} vs ${r.contextSwitchCount}/${r.ultSwitchCount}），调度路径未引入额外抖动`,
+    );
+  }
+
+  // 判定“空间效率”与“时间效率”两条主线，给出“时空效率双提升 / 空间效率提升 / 时间效率提升 / 时空权衡”等明确学术定性结论
+  let spaceScoreR = 0;
+  let spaceScoreL = 0;
+  // 空间效率：平均滞留、半满页、水位/弹性、整片回流
+  if (fragScoreR > fragScoreL) spaceScoreR += 2;
+  else if (fragScoreL > fragScoreR) spaceScoreL += 2;
+  if (slabDiff > 10 || pageRecDiff > 10) spaceScoreR += 1;
+  else if (slabDiff < -10 || pageRecDiff < -10) spaceScoreL += 1;
+  if (leftIsG3 !== rightIsG3) {
+    if (leftIsG3) spaceScoreR += 1; else spaceScoreL += 1;
+  } else if (poolDiff >= 15) spaceScoreR += 1;
+  else if (poolDiff <= -15) spaceScoreL += 1;
+
+  let timeScoreR = 0;
+  let timeScoreL = 0;
+  // 时间效率：准入/防饥饿排队耗时、单位生命周期吞吐、单位块时间锁定代价、整理 CPU 耗时与上下文切换
+  if (admDiff >= 5 || oomDiff <= -1 || starveDiff <= -10 || pendingDiff <= -1) timeScoreR += 2;
+  else if (admDiff <= -5 || oomDiff >= 1 || starveDiff >= 10 || pendingDiff >= 1) timeScoreL += 2;
+  if (freedDiff / maxFreed >= 0.03 || taskDiff >= 10) timeScoreR += 1;
+  else if (-freedDiff / maxFreed >= 0.03 || -taskDiff >= 10) timeScoreL += 1;
+  if (unitDiff < 0 && Math.abs(unitDiff) / Math.max(1, l.strandedByteTicksPerFreedBlock, r.strandedByteTicksPerFreedBlock) >= 0.03) timeScoreR += 1;
+  else if (unitDiff > 0 && Math.abs(unitDiff) / Math.max(1, l.strandedByteTicksPerFreedBlock, r.strandedByteTicksPerFreedBlock) >= 0.03) timeScoreL += 1;
+  if (ctxDiff / maxCtx <= -0.05) timeScoreR += 1;
+  else if (ctxDiff / maxCtx >= 0.05) timeScoreL += 1;
+  // 若整理 CPU 开销显著更高但未在准入/吞吐/单位块时间上挣回优势，则计为时间成本扣分
+  const compactDiff = r.compactCpuTicksSpent - l.compactCpuTicksSpent;
+  if (compactDiff > 500 && timeScoreR <= timeScoreL) timeScoreL += 1;
+  else if (compactDiff < -500 && timeScoreL <= timeScoreR) timeScoreR += 1;
+
+  const spaceWinner: 'right' | 'left' | 'tie' = spaceScoreR > spaceScoreL ? 'right' : spaceScoreL > spaceScoreR ? 'left' : 'tie';
+  const timeWinner: 'right' | 'left' | 'tie' = timeScoreR > timeScoreL ? 'right' : timeScoreL > timeScoreR ? 'left' : 'tie';
+
+  let verdict: CompareConclusionResult['verdict'] = 'tie';
+  let badgeText = '时空效率接近';
+  let efficiencySummary = '双方在空间利用率与时间执行效率上总体接近';
+
+  if (spaceWinner === 'right' && timeWinner === 'right') {
+    verdict = 'right';
+    badgeText = `时空效率双提升：右（${rightName}）`;
+    efficiencySummary = `右（${rightName}）实现了【空间效率与时间效率双提升】：既降低了碎片滞留、加快整片页周转，又通过更少饥饿等待或更低的单位块锁定时间提升了整体运行效率`;
+  } else if (spaceWinner === 'left' && timeWinner === 'left') {
+    verdict = 'left';
+    badgeText = `时空效率双提升：左（${leftName}）`;
+    efficiencySummary = `左（${leftName}）实现了【空间效率与时间效率双提升】：空间紧凑度与时间吞吐表现均优于右方`;
+  } else if (spaceWinner === 'right' && timeWinner === 'tie') {
+    verdict = 'right';
+    badgeText = `提升空间效率：右（${rightName}）`;
+    efficiencySummary = compactDiff > 20
+      ? `右（${rightName}）显著【提升了空间效率】（更低滞留与更高页片周转），仅付出少量整理 CPU 时间（${r.compactCpuTicksSpent} tick），属于以微小时空整理换取高空间利用率`
+      : `右（${rightName}）显著【提升了空间效率】，同时未引入额外时间开销`;
+  } else if (spaceWinner === 'left' && timeWinner === 'tie') {
+    verdict = 'left';
+    badgeText = `提升空间效率：左（${leftName}）`;
+    efficiencySummary = `左（${leftName}）在当前负载下【提升了空间效率】（更低平均滞留与更紧凑页复用），时间开销与右方持平`;
+  } else if (timeWinner === 'right' && spaceWinner === 'tie') {
+    verdict = 'right';
+    badgeText = `提升时间效率：右（${rightName}）`;
+    efficiencySummary = `右（${rightName}）显著【提升了时间效率】（更少饥饿阻塞、更高吞吐或更低单位块锁定时间），双方空间占用接近`;
+  } else if (timeWinner === 'left' && spaceWinner === 'tie') {
+    verdict = 'left';
+    badgeText = `提升时间效率：左（${leftName}）`;
+    efficiencySummary = `左（${leftName}）显著【提升了时间效率】（更少等待/整理耗时或更高吞吐），双方空间占用接近`;
+  } else if (spaceWinner === 'right' && timeWinner === 'left') {
+    verdict = 'mixed';
+    badgeText = '空间↑ 时间↓（典型时空权衡）';
+    efficiencySummary = `右（${rightName}）【提升了空间效率】（抗碎片与页周转更强），左（${leftName}）【时间效率占优】（更少整理/切换耗时），呈现典型的“时间换空间”权衡`;
+  } else if (spaceWinner === 'left' && timeWinner === 'right') {
+    verdict = 'mixed';
+    badgeText = '时间↑ 空间↓（典型时空权衡）';
+    efficiencySummary = `右（${rightName}）【提升了时间效率】（准入/吞吐/低阻塞更强），左（${leftName}）【空间效率占优】（滞留浪费更低），呈现典型的“空间换时间”权衡`;
+  }
+
+  const stageLabel = tick >= durationTicks ? '全程 20 项全量结论' : '阶段 20 项全量结论';
+  const scoreSummary = `6 大维度（20 项指标）：右占优 ${winR} 维 · 左占优 ${winL} 维 · 持平 ${tieDim} 维`;
+
+  return {
+    verdict,
+    badgeText,
+    scoreSummary,
+    summaryText: `${stageLabel}（${scenarioId} · ${tick}/${durationTicks}t）：${efficiencySummary}。`,
+    dimensions,
+  };
+}
+
 // 对比实例侧别角色：baseline 仅列传统/普通对照算法，ours 仅列我们自研的寿命聚簇方案及其消融变体
 export type CompareSideRole = 'baseline' | 'ours';
 
@@ -317,6 +607,16 @@ export const VIEW3_HTML = `
         </div>
       </div>
     </div>
+
+    <section class="panel v3-conclusion-card" id="v3-conclusion-card" data-testid="v3-conclusion-card" data-verdict="pending" data-expanded="false">
+      <div class="v3-conclusion-head">
+        <span id="v3-conclusion-badge" class="v3-conclusion-badge">等待开始对比</span>
+        <span id="v3-conclusion-score" class="v3-conclusion-score">覆盖 20 项指标</span>
+        <span id="v3-conclusion-text" class="v3-conclusion-text" title="">尚未推进仿真：点击顶部“▶ 开始对比”或“⏭ 单步 100”后，将联立全部 20 项指标给出六维度归因结论。</span>
+        <button id="btn-v3-toggle-dims" type="button" class="v3-conclusion-toggle" hidden>▾ 展开六维详情</button>
+      </div>
+      <div id="v3-conclusion-dims" class="v3-conclusion-dims" hidden></div>
+    </section>
   </div>
 
   <!-- 视图三对比参数设置弹窗 -->
@@ -378,6 +678,16 @@ export const VIEW3_HTML = `
         </div>
       </div>
     </div>
+
+    <section class="panel v3-conclusion-card" id="v3-conclusion-card" data-testid="v3-conclusion-card" data-verdict="pending" data-expanded="false">
+      <div class="v3-conclusion-head">
+        <span id="v3-conclusion-badge" class="v3-conclusion-badge">等待开始对比</span>
+        <span id="v3-conclusion-score" class="v3-conclusion-score">覆盖 20 项指标</span>
+        <span id="v3-conclusion-text" class="v3-conclusion-text" title="">尚未推进仿真：点击顶部“▶ 开始对比”或“⏭ 单步 100”后，将联立全部 20 项指标给出六维度归因结论。</span>
+        <button id="btn-v3-toggle-dims" type="button" class="v3-conclusion-toggle" hidden>▾ 展开六维详情</button>
+      </div>
+      <div id="v3-conclusion-dims" class="v3-conclusion-dims" hidden></div>
+    </section>
   </div>
 `;
 
@@ -423,6 +733,7 @@ export class CompareView {
     activePresetId: StandardComparePresetId;
   } | null = null;
   private modalDraftDirty = false;
+  private conclusionDimsExpanded = false;
 
   constructor(readonly root: HTMLElement) {
     // 注入模板并按默认固有方案 1（S2：G1_FF vs G4_OURS）完成首帧装载
@@ -730,6 +1041,16 @@ export class CompareView {
     });
     tabTable.addEventListener('click', () => {
       activateSubtab('table');
+    });
+
+    // 底部结论栏“展开/收起六维详情”切换按钮：默认收起保持主图表区宽敞
+    mustEl<HTMLButtonElement>('btn-v3-toggle-dims').addEventListener('click', (ev) => {
+      this.conclusionDimsExpanded = !this.conclusionDimsExpanded;
+      const card = mustEl('v3-conclusion-card');
+      card.dataset.expanded = this.conclusionDimsExpanded ? 'true' : 'false';
+      mustEl('v3-conclusion-dims').hidden = !this.conclusionDimsExpanded;
+      setText(ev.currentTarget as HTMLButtonElement, this.conclusionDimsExpanded ? '▴ 收起详情' : '▾ 展开六维详情');
+      for (const inst of this.charts) inst.resize();
     });
   }
 
@@ -1046,8 +1367,37 @@ export class CompareView {
     mustEl('v3-progress').dataset.tick = String(this.leftKernel.tick);
     mustEl('v3-progress').dataset.synced = this.leftKernel.tick === this.rightKernel.tick ? 'true' : 'false';
 
-    // 刷新对比表数值与图例当前值；仅在显式要求 drawChartsToo 时重绘四张曲线图以节省绘制开销
+    // 刷新对比表数值、对比结论卡片与图例当前值；仅在显式要求 drawChartsToo 时重绘四张曲线图以节省绘制开销
     this.updateTableCells();
+    const conclusion = buildCompareConclusion({
+      scenarioId: this.scenarioId,
+      tick: this.leftKernel.tick,
+      durationTicks: this.durationTicks,
+      leftName: lp.shortLabel,
+      rightName: rp.shortLabel,
+      leftIsG3: lp.poolMode === 'G3_QUOTA',
+      rightIsG3: rp.poolMode === 'G3_QUOTA',
+      leftMetrics: this.leftKernel.getMetricsSnapshot(),
+      rightMetrics: this.rightKernel.getMetricsSnapshot(),
+    });
+    const conclusionCard = mustEl('v3-conclusion-card');
+    conclusionCard.dataset.verdict = conclusion.verdict;
+    setText(mustEl('v3-conclusion-badge'), conclusion.badgeText);
+    setText(mustEl('v3-conclusion-score'), conclusion.scoreSummary);
+    const conclusionTextEl = mustEl('v3-conclusion-text');
+    setText(conclusionTextEl, conclusion.summaryText);
+    conclusionTextEl.title = conclusion.summaryText;
+    const toggleBtn = mustEl<HTMLButtonElement>('btn-v3-toggle-dims');
+    const dimsHost = mustEl('v3-conclusion-dims');
+    if (conclusion.dimensions.length === 0) {
+      toggleBtn.hidden = true;
+      dimsHost.hidden = true;
+      dimsHost.replaceChildren();
+    } else {
+      toggleBtn.hidden = false;
+      dimsHost.hidden = !this.conclusionDimsExpanded;
+      dimsHost.replaceChildren(...conclusion.dimensions.map((line) => el('div', 'v3-conclusion-dim-item', line)));
+    }
     this.refreshLegendsCurrentValues();
     if (drawChartsToo) this.drawCharts();
   }
