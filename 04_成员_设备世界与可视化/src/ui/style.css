@@ -693,6 +693,7 @@ h1, h2, h3, p { margin: 0; }
 
 #memory-matrix {
   display: block;
+  flex-shrink: 0;
   border-radius: 6px;
   cursor: crosshair;
   user-select: none;

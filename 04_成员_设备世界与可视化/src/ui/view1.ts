@@ -927,8 +927,9 @@ export class WorkbenchView {
 
   // 根据矩阵容器可用宽高取最小值作为正方形画布边长（最小 200px），尺寸变化时同步 CSS 宽高。
   private resizeMatrixCanvas(): void {
-    const w = this.matrixStage.clientWidth - 8;
-    const h = this.matrixStage.clientHeight - 8;
+    // .matrix-stage 的 padding 为 8px（上下左右共 16px），clientWidth 含内边距，须扣除完整 16px。
+    const w = this.matrixStage.clientWidth - 16;
+    const h = this.matrixStage.clientHeight - 16;
     const size = Math.max(200, Math.floor(Math.min(w, h)));
     if (size !== this.matrixCssSize) {
       this.matrixCssSize = size;
@@ -1426,6 +1427,7 @@ export class WorkbenchView {
     this.effects = this.effects.filter((e) => ts - e.startTs < e.durationMs);
     this.flows = this.flows.filter((f) => ts - f.startTs < f.durationMs);
     drawMatrix(this.matrixCanvas, {
+      cssSizeHint: this.matrixCssSize,
       snap: snap.memory,
       zones: snap.zoneConfigs,
       totalFrames: snap.memory.zoneIndex.length,
