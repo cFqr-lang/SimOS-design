@@ -129,7 +129,7 @@ export const VIEW2_HTML = `
       </select>
     </label>
     <button id="btn-lab-io-block" data-testid="btn-lab-io-block" class="lab-btn-io">发起磁盘 I/O 阻塞</button>
-    <button id="btn-lab-run-pause" data-testid="btn-lab-run-pause">⏸ 暂停</button>
+    <button id="btn-lab-run-pause" data-testid="btn-lab-run-pause">▶ 开始实验室</button>
     <button id="btn-lab-reset" data-testid="btn-lab-reset">↻ 重置</button>
     <button id="btn-open-v2-settings" type="button">⚙ 步进与参数</button>
     <span class="clock-chip">lab tick: <strong id="lab-tick">0</strong></span>
@@ -324,7 +324,7 @@ export class LabView {
   private workloadKernel: Kernel | null = null;
   private labModel: LabModel = 'KLT';
   private labN = 2;
-  private labRunning = true;
+  private labRunning = false;
   private labTickDebt = 0;
   private frameNo = 0;
   private lastLabMetricsTs = -10000;
@@ -357,6 +357,7 @@ export class LabView {
     this.labKernel = new Kernel({ rootSeed: 42, cpuCount: 4, policyGroup: 'G4_OURS', backgroundDaemons: false });
     this.setupLabFixture('KLT', 2);
     this.bindEvents();
+    this.updateLabRunButton();
     this.updateCostTable();
     this.renderLabMetrics();
     this.drawGraph();
@@ -479,7 +480,7 @@ export class LabView {
   // 同步实验室运行按钮的文案与 active 高亮类，使按钮外观与 labRunning 状态一致
   private updateLabRunButton(): void {
     const btn = mustEl<HTMLButtonElement>('btn-lab-run-pause');
-    setText(btn, this.labRunning ? '⏸ 暂停实验室' : '▶ 继续运行实验室');
+    setText(btn, this.labRunning ? '⏸ 暂停实验室' : '▶ 开始实验室');
     btn.classList.toggle('active', this.labRunning);
   }
 
