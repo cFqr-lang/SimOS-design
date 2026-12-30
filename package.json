@@ -24,6 +24,7 @@
     "pack:win": "node scripts/pack_desktop.mjs --win",
     "pack:mac": "node scripts/pack_desktop.mjs --mac",
     "pack:portable": "node scripts/pack_desktop.mjs --portable-only",
+    "bundle:installer": "node scripts/make_installer_bundle.mjs",
     "verify": "node scripts/verify.mjs"
   },
   "devDependencies": {
