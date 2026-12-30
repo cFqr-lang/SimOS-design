@@ -1,8 +1,8 @@
 {
   "version": "1.0.0",
   "installerName": "SimOS-Setup-1.0.0.exe",
-  "sizeBytes": 121915834,
-  "sha256": "08d5aad47ccd313b0b6dad65e19e24a5c160b3fa32a63ccb5096f5db79f71861",
+  "sizeBytes": 121916528,
+  "sha256": "e1151933e3aeafea19b1d3c209bf5cd5c7bd776e316249bbb3b39aa62b4c4a81",
   "launcher": "安装SimOS.bat",
   "parts": [
     {
@@ -15,7 +15,7 @@
     },
     {
       "name": "SimOS-Setup-1.0.0.exe.part3",
-      "sizeBytes": 38029754
+      "sizeBytes": 38030448
     }
   ]
 }
